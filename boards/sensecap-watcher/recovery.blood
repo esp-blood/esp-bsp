@@ -1,0 +1,94 @@
+namespace watcher
+
+extern service Recovery {
+    fn write(pin: i32, level: i32) -> i32 = "esp32s3_gpio_write"
+}
+
+// NXP UM10204 rev. 7.0 §3.1.16 and table 11. Allow at least five
+// microseconds for each low, high, STOP setup and bus-free interval.
+// The caller reserves TIMG1/T1 with APB <= 80 MHz divided by 80.
+priv fn clear_delay(polls: i32) -> i32 needs { TouchBus } {
+    let start = TouchBus.capture(polls)
+    if start != 0 { return start }
+    let then = TouchBus.ticks()
+    for _ in 0..polls {
+        let status = TouchBus.capture(polls)
+        if status != 0 { return status }
+        if std.u32.wrapping_sub(TouchBus.ticks(), then) > 5u32 { return 0 }
+    }
+    -2
+}
+
+priv fn clear_clock(polls: i32) -> i32 needs { BoardHal, TouchBus } {
+    for _ in 0..polls {
+        let high = BoardHal.read(SCL)
+        if high < 0 { return high }
+        if high == 1 {
+            let wait = clear_delay(polls)
+            if wait != 0 { return wait }
+            let held = BoardHal.read(SCL)
+            if held == 1 { return 0 }
+            return if held < 0 { held } else { -8 }
+        }
+    }
+    -8
+}
+
+// NXP UM10204 rev. 7.0 §3.1.4. For STOP, first pull SDA down with
+// SCL low. Release SDA only after observing the clock return high.
+priv fn clear_cycle(stop: bool, polls: i32) -> i32 needs { BoardHal, TouchBus, Recovery } {
+    let low = Recovery.write(SCL, 0)
+    if low != 0 { return low }
+    if stop {
+        let clock = BoardHal.read(SCL)
+        if clock != 0 { return if clock < 0 { clock } else { -8 } }
+        let data = Recovery.write(SDA, 0)
+        if data != 0 { return data }
+    }
+    let pause = clear_delay(polls)
+    if pause != 0 { return pause }
+    let release = Recovery.write(SCL, 1)
+    if release != 0 { return release }
+    let ready = clear_clock(polls)
+    if ready != 0 || !stop { return ready }
+    let idle = Recovery.write(SDA, 1)
+    if idle != 0 { return idle }
+    clear_delay(polls)
+}
+
+priv fn clear_stuck_data(polls: i32) -> i32 needs { BoardHal, TouchBus, Recovery } {
+    for _ in 0..9 {
+        let pulse = clear_cycle(false, polls)
+        if pulse != 0 { return pulse }
+        let data = BoardHal.read(SDA)
+        if data < 0 { return data }
+        if data == 1 { return clear_cycle(true, polls) }
+    }
+    -8
+}
+
+/// Exclusive ownership after an interrupted I2C0 operation. Only pulse
+/// with SDA held low, never actively drive either line high. No replay.
+@export("watcher_bus_recover")
+pub fn bus_recover(polls: i32) -> i32 needs { BoardHal, TouchBus, Recovery } {
+    if polls < 1 || polls > 65535 { return -1 }
+    // Seeed 8e37f7cc BSP_GENERAL_I2C_SDA/SCL. Use board.blood's
+    // open-drain handoff with external pull-ups on both pads.
+    let data = release_line(SDA)
+    if data != 0 { return data }
+    let clock = release_line(SCL)
+    if clock != 0 { return clock }
+    let ready = clear_clock(polls)
+    if ready != 0 { return ready }
+    let sda = BoardHal.read(SDA)
+    if sda < 0 { return sda }
+    if sda == 0 {
+        let result = clear_stuck_data(polls)
+        if result != 0 {
+            let _ = Recovery.write(SCL, 1)
+            let _ = Recovery.write(SDA, 1)
+            return result
+        }
+    }
+    bus_init()
+}

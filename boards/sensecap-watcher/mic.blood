@@ -1,0 +1,75 @@
+namespace watcher
+
+extern service MicBus {
+    fn level(din: i32, src: u32, scratch: u32, polls: i32) -> i32 = "esp32s3_i2s_level"
+}
+
+// Seeed 8e37f7cc sensecap-watcher.h and sensecap-watcher.c
+// bsp_audio_codec_microphone_init. The ES7243 at 0x13 is a different
+// device. Require the ES7243E identifiers at the schematic U13 address.
+priv const MIC_ADDR: i32 = 0x14
+
+priv fn mic_check(reg: i32, expected: i32, polls: i32) -> i32 needs { BoardHal } {
+    let value = BoardHal.read_reg(MIC_ADDR, reg, polls)
+    if value < 0 { return value }
+    if value == expected { 0 } else { -8 }
+}
+
+// Everest ES7243E rev 2.0 pp. 13–26. Register/value pairs. Hold both
+// slots muted while resetting, configuring 256 fs slave clocks and
+// setting the bias. See esp-adf 2dce88aa es7243e_open for analog trim.
+// Select 16-bit Philips I2S with left muted (DAC echo) and +27 dB gain
+// on the right mic as wired in Seeed 3ca69aef sheet 8, U11 and U13.
+priv const MIC_SETUP: [u8; 60] =
+    b"\x0b\xcc\x00\x1e\x01\x00\x16\xff\x02\x00\x03\x20\x04\x01\x05\x00\x07\x00\x08\xff\x0c\x00\x0d\x00\x0e\xbf\x0f\x80\x17\x01\x18\x26\x19\x77\x1a\xf4\x1b\x66\x1e\x00\x1f\x0c\x20\x10\x21\x19\xf9\x00\x00\x80\x01\x3a\x16\x3f\x16\x00\x17\x02\x0b\x8c"
+
+priv fn mic_start(polls: i32) -> i32 needs { BoardHal } {
+    let table: [u8] = MIC_SETUP
+    for n in 0..30 {
+        let i = n * 2u64
+        let status = BoardHal.write_reg(MIC_ADDR, table[i].to_i32(), table[i + 1].to_i32(), polls)
+        if status != 0 { return status }
+    }
+    mic_check(0x0b, 0x8c, polls)
+}
+
+// ES7243E rev 2.0 registers 0x0B, 0x16–17, 0x20–21, 0x00–01.
+// Attempt every shutdown step even after a failed write or lost ACK.
+priv const MIC_STOP: [u8; 14] = b"\x0b\xcc\x16\xff\x17\x00\x20\x00\x21\x00\x00\x1e\x01\x00"
+
+priv fn mic_stop(polls: i32) -> i32 needs { BoardHal } {
+    let table: [u8] = MIC_STOP
+    let error = 0i32
+    for n in 0..7 {
+        let i = n * 2u64
+        let status = BoardHal.write_reg(MIC_ADDR, table[i].to_i32(), table[i + 1].to_i32(), polls)
+        if status != 0 { error = status }
+    }
+    if error != 0 { return error }
+    mic_check(0x16, 0xff, polls)
+}
+
+/// Explicit single measurement after TX initialization. The caller owns
+/// the test stimulus, speaker state and both internal DRAM allocations.
+@export("watcher_mic_level")
+pub fn mic_level(src: u32, scratch: u32, polls: i32) -> i32 needs { BoardHal, MicBus } {
+    // ESP32-S3 TRM §3.4.6. Same two 4092-byte ranges as i2s_level.
+    if polls < 1 || polls > 65535 || ((src | scratch) & 3u32) != 0 { return -1 }
+    if src < 0x3fc88000u32 || src > 0x3fcff004u32 ||
+        scratch < 0x3fc88000u32 || scratch > 0x3fcff004u32 { return -1 }
+    if src < scratch + 4092u32 && scratch < src + 4092u32 { return -1 }
+
+    let high = mic_check(0xfd, 0x7a, polls)
+    if high != 0 { return high }
+    let low = mic_check(0xfe, 0x43, polls)
+    if low != 0 { return low }
+    // Seeed 8e37f7cc BSP_AUDIO_I2S_DSIN. GPIO15 requires release from XTAL_32K.
+    let pin = BoardHal.claim_input(15, 0)
+    if pin != 0 { return pin }
+    let start = mic_start(polls)
+    let value = if start == 0 { MicBus.level(15, src, scratch, polls) } else { start }
+    let stop = mic_stop(polls)
+    if value == -5 { return -5 }
+    if stop != 0 { return -9 }
+    value
+}

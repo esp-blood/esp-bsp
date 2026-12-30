@@ -1,0 +1,129 @@
+namespace watcher
+
+extern service PanelBus {
+    fn init(polls: i32) -> i32 = "esp32s3_qspi_init"
+    fn route(clk: i32, d0: i32, d1: i32, d2: i32, d3: i32, cs: i32) -> i32 = "esp32s3_qspi_route"
+    fn prepare(op: i32, addr: i32, count: i32, quad: i32) -> i32 = "esp32s3_qspi_prepare"
+    fn stage(index: i32, word: u32) -> i32 = "esp32s3_qspi_stage"
+    fn send(polls: i32) -> i32 = "esp32s3_qspi_send"
+    fn repeat16(op: i32, addr: i32, word: i32, count: i32, polls: i32) -> i32 = "esp32s3_qspi_repeat16"
+}
+
+// Seeed-Studio/SenseCAP-Watcher-Firmware 8e37f7cc, components/sensecap-watcher/
+// include/sensecap-watcher.h lines 49–53, 90, 131–137 and sensecap-watcher.c
+// bsp_lcd_pannel_init. SPI3 mode 3, 40 MHz, CS idle high. No separate D/C.
+priv const LCD_CLK: i32 = 7
+priv const LCD_D0: i32 = 9
+priv const LCD_D1: i32 = 1
+priv const LCD_D2: i32 = 14
+priv const LCD_D3: i32 = 13
+priv const LCD_CS: i32 = 45
+priv const LCD_WIDTH: i32 = 412
+priv const LCD_HEIGHT: i32 = 412
+
+/// Explicit post-boot handoff. Caller owns GPIO45 after strapping and the powered panel.
+@export("watcher_panel_attach")
+pub fn panel_attach(polls: i32) -> i32 needs { BoardHal, PanelBus } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let cs = BoardHal.claim_output(LCD_CS, 1, 0, 0)
+    if cs != 0 { return cs }
+    let clk = BoardHal.claim_output(LCD_CLK, 1, 0, 0)
+    if clk != 0 { return clk }
+    let d0 = BoardHal.claim_output(LCD_D0, 0, 0, 0)
+    if d0 != 0 { return d0 }
+    let d1 = BoardHal.claim_output(LCD_D1, 0, 0, 0)
+    if d1 != 0 { return d1 }
+    let d2 = BoardHal.claim_output(LCD_D2, 0, 0, 0)
+    if d2 != 0 { return d2 }
+    let d3 = BoardHal.claim_output(LCD_D3, 0, 0, 0)
+    if d3 != 0 { return d3 }
+    let initialized = PanelBus.init(polls)
+    if initialized != 0 { return initialized }
+    PanelBus.route(LCD_CLK, LCD_D0, LCD_D1, LCD_D2, LCD_D3, LCD_CS)
+}
+
+// Espressif esp_lcd_spd2010 1.0.2 esp_lcd_spd2010.c tx_param, tx_color.
+// ESP-IDF v6.0.2 esp_lcd/spi/esp_lcd_panel_io_spi.c. Only color data is quad.
+priv fn panel_param(cmd: i32, count: i32, word: u32, polls: i32) -> i32 needs { PanelBus } {
+    let ready = PanelBus.prepare(0x02, cmd << 8, count, 0)
+    if ready != 0 { return ready }
+    if count != 0 {
+        let staged = PanelBus.stage(0, word)
+        if staged != 0 { return staged }
+    }
+    PanelBus.send(polls)
+}
+
+// The FIFO shifts the least significant byte first. The SPD2010 test in
+// esp_lcd_spd2010 1.0.2 test_apps/main/test_esp_lcd_spd2010.c swaps RGB565.
+priv fn panel_swap(word: u32) -> u32 {
+    ((word & 0xff00ffu32) << 8u32) | ((word >> 8u32) & 0xff00ffu32)
+}
+
+// esp_lcd_spd2010 1.0.2 panel_spd2010_draw_bitmap and ESP-IDF v6.0.2
+// esp_lcd/include/esp_lcd_panel_commands.h. Inclusive 16-bit endpoints.
+priv fn panel_window(x: i32, y: i32, w: i32, h: i32, polls: i32) -> i32 needs { PanelBus } {
+    if w < 1 || w > LCD_WIDTH || h < 1 || h > LCD_HEIGHT { return -1 }
+    if x < 0 || x > LCD_WIDTH - w || y < 0 || y > LCD_HEIGHT - h { return -1 }
+    let cols = x.to_u32() | ((x + w - 1).to_u32() << 16u32)
+    let rows = y.to_u32() | ((y + h - 1).to_u32() << 16u32)
+    let col_status = panel_param(0x2a, 4, panel_swap(cols), polls)
+    if col_status != 0 { return col_status }
+    panel_param(0x2b, 4, panel_swap(rows), polls)
+}
+
+priv fn panel_draw(x: i32, y: i32, w: i32, h: i32, first: u32, second: u32, polls: i32) -> i32 needs { PanelBus } {
+    if polls < 1 || polls > 65535 || w < 1 || h < 1 || w > 32 || h > 32 { return -1 }
+    if x < 0 || y < 0 || x > LCD_WIDTH - w || y > LCD_HEIGHT - h { return -1 }
+    let n = w * h
+    if n > 32 { return -1 }
+    let window = panel_window(x, y, w, h, polls)
+    if window != 0 { return window }
+    let ready = PanelBus.prepare(0x32, 0x002c00, n * 2, 1)
+    if ready != 0 { return ready }
+    for i in 0..((n + 1) / 2) {
+        let pair = if i == 0 { first } else { second }
+        let mask = if 2 * i + 1 == n { 0xffffu32 } else { 0xffffffffu32 }
+        let staged = PanelBus.stage(i, panel_swap(pair) & mask)
+        if staged != 0 { return staged }
+    }
+    PanelBus.send(polls)
+}
+
+// Clip a positive length without adding two potentially large positive inputs.
+priv fn panel_length(start: i32, size: i32, limit: i32) -> i32 {
+    let visible = if start < 0 { size + start } else { size }
+    let room = if start < 0 { limit } else { limit - start }
+    if visible < room { visible } else { room }
+}
+
+/// Clip to the display. Empty intersections succeed without any bus traffic.
+@export("watcher_panel_rect")
+pub fn panel_rect(x: i32, y: i32, w: i32, h: i32, rgb565: i32, polls: i32) -> i32 needs { PanelBus } {
+    if polls < 1 || polls > 65535 || rgb565 < 0 || rgb565 > 65535 || w < 1 || h < 1 { return -1 }
+    let width = panel_length(x, w, LCD_WIDTH)
+    let height = panel_length(y, h, LCD_HEIGHT)
+    if width <= 0 || height <= 0 { return 0 }
+    let left = if x < 0 { 0 } else { x }
+    let top = if y < 0 { 0 } else { y }
+    let window = panel_window(left, top, width, height, polls)
+    if window != 0 { return window }
+    // SPD2010 1.0.2 tx_color and ESP-IDF v6.0.2 esp_lcd/spi/
+    // esp_lcd_panel_io_spi.c panel_io_spi_tx_color keep CS active between chunks.
+    PanelBus.repeat16(0x32, 0x002c00, panel_swap(rgb565.to_u32()).to_i32(), width * height, polls)
+}
+
+/// Fill at most 32 pixels with one RGB565 value.
+@export("watcher_panel_fill")
+pub fn panel_fill(x: i32, y: i32, w: i32, h: i32, rgb565: i32, polls: i32) -> i32 needs { PanelBus } {
+    if rgb565 < 0 || rgb565 > 65535 { return -1 }
+    let pair = rgb565.to_u32() | (rgb565.to_u32() << 16u32)
+    panel_draw(x, y, w, h, pair, pair, polls)
+}
+
+/// Write up to four pixels in a row. Each word holds the earlier pixel in its low half.
+@export("watcher_panel_span")
+pub fn panel_span(x: i32, y: i32, count: i32, first: u32, second: u32, polls: i32) -> i32 needs { PanelBus } {
+    if count > 4 { return -1 }
+    panel_draw(x, y, count, 1, first, second, polls)
+}

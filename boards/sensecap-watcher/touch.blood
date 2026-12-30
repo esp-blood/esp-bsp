@@ -1,0 +1,197 @@
+namespace watcher
+
+extern service TouchBus {
+    fn enable() -> i32 = "esp32s3_i2c_enable"
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 = "esp32s3_i2c_init"
+    fn route(scl: i32, sda: i32) -> i32 = "esp32s3_i2c_route_claimed"
+    fn query(address: i32, lo: i32, hi: i32, polls: i32) -> i32 = "esp32s3_i2c_write_reg"
+    fn begin(address: i32, cmd: i32, count: i32) -> i32 = "esp32s3_i2c_write_begin"
+    fn push(word: u32, count: i32) -> i32 = "esp32s3_i2c_write_push"
+    fn commit(polls: i32) -> i32 = "esp32s3_i2c_write_commit"
+    fn receive(address: i32, count: i32, polls: i32) -> i32 = "esp32s3_i2c_read_raw"
+    fn pop() -> i32 = "esp32s3_i2c_read_byte"
+    fn capture(polls: i32) -> i32 = "esp32s3_timer_capture"
+    fn ticks() -> u32 = "esp32s3_timer_low"
+}
+
+// Seeed SenseCAP-Watcher-Firmware 8e37f7cc, sensecap-watcher.h and
+// bsp_touch_indev_init. Dedicated I2C1, pull-ups, no axis transforms.
+priv const TOUCH_SDA: i32 = 39
+priv const TOUCH_SCL: i32 = 38
+
+// Espressif esp_lcd_touch_spd2010 0.0.1, CodeCraft e9305c77
+// platforms/esp-idf/components/esp_lcd_touch_spd2010/{include/esp_lcd_touch_spd2010.h,
+// esp_lcd_touch_spd2010.c}. Separate write and read with a 200 us gap
+// after each STOP. Caller supplies TIMG1/T1 with APB <= 80 MHz divided by 80.
+priv const TOUCH_ADDR: i32 = 0x53
+
+priv fn touch_pause(polls: i32) -> i32 needs { TouchBus } {
+    let start = TouchBus.capture(polls)
+    if start != 0 { return start }
+    let then = TouchBus.ticks()
+    for _ in 0..polls {
+        let status = TouchBus.capture(polls)
+        if status != 0 { return status }
+        if std.u32.wrapping_sub(TouchBus.ticks(), then) > 200u32 { return 0 }
+    }
+    -2
+}
+
+priv fn touch_fetch(cmd: i32, count: i32, polls: i32) -> i32 needs { TouchBus } {
+    let sent = TouchBus.query(TOUCH_ADDR, cmd & 255, cmd >> 8, polls)
+    if sent != 0 { return sent }
+    let gap = touch_pause(polls)
+    if gap != 0 { return gap }
+    let read = TouchBus.receive(TOUCH_ADDR, count, polls)
+    if read != 0 { return read }
+    touch_pause(polls)
+}
+
+// Write a little-endian command and a little-endian argument.
+priv fn touch_command(cmd: i32, arg: u32, polls: i32) -> i32 needs { TouchBus } {
+    let staged = TouchBus.begin(TOUCH_ADDR, cmd, 3)
+    if staged != 0 { return staged }
+    let pushed = TouchBus.push(arg << 8u32, 3)
+    if pushed != 0 { return pushed }
+    let sent = TouchBus.commit(polls)
+    if sent != 0 { return sent }
+    touch_pause(polls)
+}
+
+priv fn touch_skip(count: i32) -> i32 needs { TouchBus } {
+    for _ in 0..count {
+        let value = TouchBus.pop()
+        if value < 0 { return value }
+    }
+    0
+}
+
+priv fn touch_word() -> i32 needs { TouchBus } {
+    let lo = TouchBus.pop()
+    if lo < 0 { return lo }
+    let hi = TouchBus.pop()
+    if hi < 0 { return hi }
+    lo | (hi << 8)
+}
+
+/// After LCD power and reset, with GPIO39 released from JTAG. The first
+/// read follows at least 50 ms later. Wait another 100 ms before polling.
+@export("watcher_touch_init")
+pub fn touch_init(polls: i32) -> i32 needs { BoardHal, TouchBus } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let data = BoardHal.claim_output(TOUCH_SDA, 1, 1, 1)
+    if data != 0 { return data }
+    let clock = BoardHal.claim_output(TOUCH_SCL, 1, 1, 1)
+    if clock != 0 { return clock }
+    let sda = BoardHal.read(TOUCH_SDA)
+    if sda < 0 { return sda }
+    let scl = BoardHal.read(TOUCH_SCL)
+    if scl < 0 { return scl }
+    if sda != 1 || scl != 1 { return -8 }
+    let enabled = TouchBus.enable()
+    if enabled != 0 { return enabled }
+    let timing = TouchBus.init(40000000, 400000)
+    if timing != 0 { return timing }
+    let route = TouchBus.route(TOUCH_SCL, TOUCH_SDA)
+    if route != 0 { return route }
+    // Espressif read_fw_version. An exact response verifies bus access only.
+    let version = touch_fetch(0x26, 18, polls)
+    if version != 0 { return version }
+    touch_skip(18)
+}
+
+// Espressif read_tp_hdp. Four header bytes, then six bytes per
+// point. Zero weight marks release. A gesture carries no coordinates.
+priv fn touch_points(flags: i32, count: i32, polls: i32) -> i32 needs { TouchBus } {
+    if count < 5 || count > 32 { return -8 }
+    let frame = touch_fetch(0x0300, count, polls)
+    if frame != 0 { return frame }
+    let header = touch_skip(4)
+    if header != 0 { return header }
+    let point: i32 = 0
+    for i in 0..4 {
+        let id = TouchBus.pop()
+        if id < 0 { return id }
+        if i == 0 && id == 0xf6 && (flags & 2) != 0 && count >= 7 {
+            return touch_skip(count - 5)
+        }
+        if id > 10 || (flags & 1) == 0 || (count - 4) % 6 != 0 { return -8 }
+        let low = touch_word()
+        if low < 0 { return low }
+        let high = touch_word()
+        if high < 0 { return high }
+        let tail = TouchBus.pop()
+        if tail < 0 { return tail }
+        if (high >> 8) != 0 {
+            let x = (low & 255) | ((high & 0xf0) << 4)
+            let y = ((low >> 8) & 255) | ((high & 15) << 8)
+            if x >= LCD_WIDTH || y >= LCD_HEIGHT { return -8 }
+            if point == 0 { point = 1 + (x | (y << 9)) }
+        }
+        if count == 10 + 6 * i.to_i32() { return point }
+    }
+    -8
+}
+
+// Espressif read_tp_hdp_status, CodeCraft e9305c77 tp_read_data.
+// Drain at most 16 continuation packets, each limited to one RX FIFO.
+priv fn touch_finish(polls: i32) -> i32 needs { TouchBus } {
+    for _ in 0..16 {
+        let status = touch_fetch(0x02fc, 8, polls)
+        if status != 0 { return status }
+        let prefix = touch_skip(2)
+        if prefix != 0 { return prefix }
+        let count = touch_word()
+        if count < 0 { return count }
+        let detail = touch_word()
+        if detail < 0 { return detail }
+        let suffix = touch_skip(2)
+        if suffix != 0 { return suffix }
+        let state = detail >> 8
+        if state == 0x82 { return touch_command(2, 1u32, polls) }
+        if state != 0 || count < 1 || count > 32 { return -8 }
+        let rest = touch_fetch(0x0300, count, polls)
+        if rest != 0 { return rest }
+        let consumed = touch_skip(count)
+        if consumed != 0 { return consumed }
+    }
+    -2
+}
+
+/// Return 1 + x + (y << 9) for the first active point, zero when
+/// absent, or a negative error. Serialize through the final TINT clear.
+@export("watcher_touch_read")
+pub fn touch_read(polls: i32) -> i32 needs { TouchBus } {
+    if polls < 1 || polls > 65535 { return -1 }
+    // Espressif read_tp_status_length and tp_read_data. Handle the BIOS
+    // and CPU handoffs before interpreting contact flags.
+    let status = touch_fetch(0x20, 4, polls)
+    if status != 0 { return status }
+    let flags = touch_word()
+    if flags < 0 { return flags }
+    let count = touch_word()
+    if count < 0 { return count }
+    if count > 32 { return -8 }
+    if (flags & 0x4000) != 0 {
+        let clear = touch_command(2, 1u32, polls)
+        if clear != 0 { return clear }
+        return touch_command(4, 1u32, polls)
+    }
+    if (flags & 0x2000) != 0 {
+        let mode = touch_command(0x50, 0u32, polls)
+        if mode != 0 { return mode }
+        let start = touch_command(0x46, 0u32, polls)
+        if start != 0 { return start }
+        return touch_command(2, 1u32, polls)
+    }
+    if (flags & 0x800) != 0 && count == 0 { return touch_command(2, 1u32, polls) }
+    if (flags & 3) != 0 {
+        let point = touch_points(flags, count, polls)
+        if point < 0 { return point }
+        let finished = touch_finish(polls)
+        if finished != 0 { return finished }
+        return point
+    }
+    if (flags & 0x808) == 0x808 { return touch_command(2, 1u32, polls) }
+    0
+}

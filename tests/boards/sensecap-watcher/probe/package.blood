@@ -1,0 +1,13 @@
+Package {
+    name: "board_probe"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "blood_main",
+            "probe_anchor",
+            "watcher_wheel_step",
+            "esp_println_word",
+            "esp_println_end",
+        ]
+    }
+}

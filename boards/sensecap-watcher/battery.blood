@@ -1,0 +1,112 @@
+namespace watcher
+
+extern service BatteryAdc {
+    fn init() -> i32 = "esp32s3_adc_init"
+    fn pad(channel: i32) -> i32 = "esp32s3_adc_pad"
+    fn read(channel: i32, atten: i32, polls: i32) -> i32 = "esp32s3_adc_read"
+}
+
+// TI PCA9535 SCPS129K section 8.3.2.3. Input reads can clear INT.
+// Decode physical levels even if the previous owner inverted input bits.
+priv fn battery_inputs(port: i32, mask: i32, polls: i32) -> i32 needs { BoardHal } {
+    let direction = BoardHal.read_reg(EXPANDER, 6 | port, polls)
+    if direction < 0 { return direction }
+    if (direction & mask) != mask { return -8 }
+    let polarity = BoardHal.read_reg(EXPANDER, 4 | port, polls)
+    if polarity < 0 { return polarity }
+    let level = BoardHal.read_reg(EXPANDER, port, polls)
+    if level < 0 { return level }
+    (level ^ polarity) & mask
+}
+
+// Seeed Watcher schematic 3ca69aef sheets 4 and 10, U3 /CHRG and /DONE
+// direct to U19, VBUS via Q20. Report the active-low signals themselves.
+// Seeed 8e37f7cc bsp_system_is_charging instead tests P0.0 high.
+// P1.5 routes to Exp_5v_IN_DET via R180 in this schematic. Vendor BAT_DET
+// and CodeCraft e9305c77 disagree on polarity. Do not infer cell presence.
+@export("watcher_battery_status")
+pub fn battery_status(polls: i32) -> i32 needs { BoardHal } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let port0 = battery_inputs(0, 7, polls)
+    if port0 < 0 { return port0 }
+    let port1 = battery_inputs(1, 32, polls)
+    if port1 < 0 { return port1 }
+    let asserted = port0 ^ 7
+    (asserted >> 2) | ((asserted & 3) << 1) | (port1 >> 2)
+}
+
+// Exclusive expander ownership spans both snapshots, all writes and
+// readback. A write error can mean the device already accepted the byte.
+priv fn battery_update(reg: i32, old: i32, value: i32, polls: i32) -> i32 needs { BoardHal } {
+    if old == value { return 0 }
+    let sent = BoardHal.write_reg(EXPANDER, reg, value, polls)
+    if sent != 0 { return sent }
+    let actual = BoardHal.read_reg(EXPANDER, reg, polls)
+    if actual < 0 { return actual }
+    if actual == value { 0 } else { -8 }
+}
+
+// Seeed 8e37f7cc BSP_PWR_SYSTEM, bsp_io_expander_init and bsp_system_shutdown.
+// Explicit release can cut power before readback. No other API calls this.
+@export("watcher_battery_hold")
+pub fn battery_hold(enable: i32, polls: i32) -> i32 needs { BoardHal } {
+    if polls < 1 || polls > 65535 || enable < 0 || enable > 1 { return -1 }
+    let output = BoardHal.read_reg(EXPANDER, 3, polls)
+    if output < 0 { return output }
+    let config = BoardHal.read_reg(EXPANDER, 7, polls)
+    if config < 0 { return config }
+    let latch = battery_update(3, output, (output & 0xfb) | (enable << 2), polls)
+    if latch != 0 { return latch }
+    battery_update(7, config, config & 0xfb, polls)
+}
+
+// Seeed 8e37f7cc BSP_BAT_ADC_CHAN. GPIO3 is a
+// strapping pin. Reserve ADC1 after boot, leave the pad in analog mode.
+// Use the vendor startup's 50 ms wait for Q17/Q18 and R140/R141/C15
+// (schematic 3ca69aef sheet 4). TIMG1/T1 must run at most 1 MHz.
+priv const VBAT_CHANNEL: i32 = 2
+
+// Watcher rec1, 2026-12-30, RAM image 29e7058f9bf65785, PCB unknown.
+// Vendor attenuation 1 clipped at 4095. Code 3 gave 1943 / 3053 / 1943
+// median counts as the divider switched off / on / off. No analog trim,
+// reference calibration or conversion to battery voltage or state of charge.
+priv const VBAT_ATTEN: i32 = 3
+
+priv fn battery_sample(polls: i32) -> i32 needs { BatteryAdc, TouchBus } {
+    let start = TouchBus.capture(polls)
+    if start != 0 { return start }
+    let then = TouchBus.ticks()
+    for _ in 0..polls {
+        let status = TouchBus.capture(polls)
+        if status != 0 { return status }
+        if std.u32.wrapping_sub(TouchBus.ticks(), then) > 50000u32 {
+            return BatteryAdc.read(VBAT_CHANNEL, VBAT_ATTEN, polls)
+        }
+    }
+    -2
+}
+
+// Seeed 8e37f7cc BSP_PWR_BAT_ADC P1.7 active high. Preload the latch
+// before enabling output. Restore in reverse order even on sampling errors.
+// On an I2C fault after a write, stop using the bus and report unknown
+// divider state (-9). The caller must recover the bus and check the gate.
+@export("watcher_battery_raw")
+pub fn battery_raw(polls: i32) -> i32 needs { BoardHal, BatteryAdc, TouchBus } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let initialized = BatteryAdc.init()
+    if initialized != 0 { return initialized }
+    let pad = BatteryAdc.pad(VBAT_CHANNEL)
+    if pad != 0 { return pad }
+    let output = BoardHal.read_reg(EXPANDER, 3, polls)
+    if output < 0 { return output }
+    let config = BoardHal.read_reg(EXPANDER, 7, polls)
+    if config < 0 { return config }
+    let high = output | 0x80
+    let drive = config & 0x7f
+    if battery_update(3, output, high, polls) != 0 { return -9 }
+    if battery_update(7, config, drive, polls) != 0 { return -9 }
+    let result = battery_sample(polls)
+    if battery_update(7, drive, config, polls) != 0 { return -9 }
+    if battery_update(3, high, output, polls) != 0 { return -9 }
+    result
+}

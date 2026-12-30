@@ -1,0 +1,167 @@
+namespace watcher
+
+extern service SpeakerBus {
+    fn dma_enable() -> i32 = "esp32s3_dma_enable"
+    fn init(polls: i32) -> i32 = "esp32s3_i2s_init"
+    fn route(mclk: i32, bclk: i32, ws: i32, dout: i32) -> i32 = "esp32s3_i2s_route"
+    fn write(src: u32, size: u32, desc: u32, polls: i32) -> i32 = "esp32s3_i2s_write"
+}
+
+// Seeed Watcher schematic 3ca69aef U14, R102, U12 and U19.
+// Seeed 8e37f7cc sensecap-watcher.h DRV_ES8311_I2C_ADDR is the write byte.
+// P1.4 controls the amplifier only. The DAC responds with the PA disabled.
+priv const ES8311: i32 = 0x18
+priv const PA_ENABLE: i32 = 0x10
+
+priv fn speaker_expect(addr: i32, reg: i32, value: i32, polls: i32) -> i32 needs { BoardHal } {
+    let readback = BoardHal.read_reg(addr, reg, polls)
+    if readback < 0 { return readback }
+    if readback == value { 0 } else { -8 }
+}
+
+priv fn speaker_set(addr: i32, reg: i32, value: i32, polls: i32) -> i32 needs { BoardHal } {
+    let result = BoardHal.write_reg(addr, reg, value, polls)
+    if result != 0 { return result }
+    speaker_expect(addr, reg, value, polls)
+}
+
+// Seeed 8e37f7cc BSP_AUDIO_I2S_* and BSP_I2S_DUPLEX_MONO_CFG.
+// GPIO16 requires post-boot release of the optional XTAL_32K pads.
+priv fn speaker_route(polls: i32) -> i32 needs { SpeakerBus, BoardHal } {
+    let gate = SpeakerBus.dma_enable()
+    if gate != 0 { return gate }
+    let init = SpeakerBus.init(polls)
+    if init != 0 { return init }
+    let data = BoardHal.claim_output(16, 0, 0, 0)
+    if data != 0 { return data }
+    for pin in 10..13 {
+        let clock = BoardHal.claim_output(pin.to_i32(), 0, 0, 0)
+        if clock != 0 { return clock }
+    }
+    SpeakerBus.route(10, 11, 12, 16)
+}
+
+// TIMG1/T1 at most 1 MHz, same source as touch. Reset, analog startup
+// and PA settle margins are policy for this single-buffer profile.
+priv fn speaker_wait(ticks: u32, polls: i32) -> i32 needs { TouchBus } {
+    let start = TouchBus.capture(polls)
+    if start != 0 { return start }
+    let then = TouchBus.ticks()
+    for _ in 0..polls {
+        let status = TouchBus.capture(polls)
+        if status != 0 { return status }
+        if std.u32.wrapping_sub(TouchBus.ticks(), then) > ticks { return 0 }
+    }
+    -2
+}
+
+// ES8311 rev 10.0 section 8. Register/value pairs for 4.096 MHz MCLK,
+// 16 kHz Philips slave, left slot, 16 bits. Tristate ASDOUT. Hold the
+// ADC modulator in reset. Mute both DAC stages and fix volume at -24 dB.
+// esp-adf 2dce88aa esp_codec_dev/device/es8311/es8311.c coeff_div,
+// es8311_open, es8311_start, es8311_set_mute and vol_range.
+priv const SPEAKER_SETUP: [u8; 50] =
+    b"\x44\x08\x02\x00\x04\x20\x05\x00\x06\x03\x07\x10\x08\xff\x09\x0c\x0a\x4c\x0b\x00\x0c\x00\x10\x1f\x11\x7f\x13\x10\x14\x00\x00\x80\x01\x3f\x31\x60\x32\x8f\x34\x00\x37\x08\x0e\x32\x12\x00\x0d\x01\x44\x08"
+
+priv fn speaker_setup(polls: i32) -> i32 needs { BoardHal, TouchBus } {
+    let reset = speaker_set(ES8311, 0, 0x1f, polls)
+    if reset != 0 { return reset }
+    let wait = speaker_wait(5000u32, polls)
+    if wait != 0 { return wait }
+    let table: [u8] = SPEAKER_SETUP
+    for n in 0..25 {
+        let i = n * 2u64
+        let result = speaker_set(ES8311, table[i].to_i32(), table[i + 1].to_i32(), polls)
+        if result != 0 { return result }
+    }
+    speaker_wait(20000u32, polls)
+}
+
+// One exclusive I2C0 lease spans the latch snapshot through final readback.
+// A write can reach the expander even if the controller reports a failure.
+priv fn speaker_send(latch: i32, src: u32, size: u32, count: i32, desc: u32, polls: i32) -> i32 needs { BoardHal, SpeakerBus, TouchBus } {
+    let enable = speaker_set(EXPANDER, 3, latch | PA_ENABLE, polls)
+    if enable != 0 { return enable }
+    let settled = speaker_wait(10000u32, polls)
+    if settled != 0 { return settled }
+    let unmute = speaker_set(ES8311, 0x31, 0, polls)
+    if unmute != 0 { return unmute }
+    // Reuse the descriptor only after TX_DONE and GDMA ownership return.
+    // The caller has checked the complete range. Each part is at most 4092 bytes.
+    for index in 0i32..count {
+        let offset = (index.to_u32() & 7u32) * (size & 4095u32)
+        let sent = SpeakerBus.write(std.u32.wrapping_add(src, offset), size, desc, polls)
+        if sent != 0 { return sent }
+    }
+    0
+}
+
+// ES8311 rev 10.0 section 8 and esp-adf 2dce88aa es8311_suspend.
+// Isolate the speaker before changing analog references.
+priv fn speaker_stop(polls: i32) -> i32 needs { BoardHal } {
+    let off = speaker_set(ES8311, 0x12, 2, polls)
+    if off != 0 { return off }
+    let analog = speaker_set(ES8311, 0x0d, 0xfc, polls)
+    if analog != 0 { return analog }
+    let reset = speaker_set(ES8311, 0, 0x1f, polls)
+    if reset != 0 { return reset }
+    speaker_set(ES8311, 1, 0, polls)
+}
+
+/// One internal DMA buffer. See esp-hal/esp32s3/dma.blood dma_region,
+/// ESP32-S3 TRM section 3.4.6 and docs/watcher-audio.md for ownership.
+@export("watcher_speaker_play")
+pub fn speaker_play(src: u32, size: u32, desc: u32, polls: i32) -> i32 needs { BoardHal, SpeakerBus, TouchBus } {
+    play_blocks(src, size, 1, desc, polls)
+}
+
+/// Play one to eight contiguous 4080-byte stereo blocks. This bounded
+/// operation permits a short clock lead-in without power cycling the DAC.
+@export("watcher_speaker_sequence")
+pub fn speaker_sequence(src: u32, count: i32, desc: u32, polls: i32) -> i32 needs { BoardHal, SpeakerBus, TouchBus } {
+    play_blocks(src, 4080u32, count, desc, polls)
+}
+
+priv fn play_blocks(src: u32, size: u32, count: i32, desc: u32, polls: i32) -> i32 needs { BoardHal, SpeakerBus, TouchBus } {
+    if count < 1 || count > 8 { return -1 }
+    if polls < 1 || polls > 65535 || size < 4 || size > 4092 || ((src | size | desc) & 3u32) != 0 { return -1 }
+    let span = size * (count.to_u32() & 15u32)
+    if src < 0x3fc88000u32 || src > 0x3fd00000u32 - span ||
+        desc < 0x3fc88000u32 || desc > 0x3fcffff4u32 { return -1 }
+    if src < desc + 12u32 && desc < src + span { return -1 }
+
+    // TI PCA9535 SCPS129K tables 8-5 and 8-7. Preload LOW before output.
+    let output = BoardHal.read_reg(EXPANDER, 3, polls)
+    if output < 0 { return output }
+    let latch = output & 0xef
+    let quiet = speaker_set(EXPANDER, 3, latch, polls)
+    if quiet != 0 { return quiet }
+    let config = BoardHal.read_reg(EXPANDER, 7, polls)
+    if config < 0 { return config }
+    let drive = speaker_set(EXPANDER, 7, config & 0xef, polls)
+    if drive != 0 { return drive }
+    let high = speaker_expect(ES8311, 0xfd, 0x83, polls)
+    if high != 0 { return high }
+    let low = speaker_expect(ES8311, 0xfe, 0x11, polls)
+    if low != 0 { return low }
+    let ready = speaker_route(polls)
+    if ready != 0 { return ready }
+    let setup = speaker_setup(polls)
+    if setup != 0 {
+        if speaker_stop(polls) == 0 { let _ = BoardHal.claim_output(10, 0, 0, 0) }
+        return setup
+    }
+    let result = speaker_send(latch, src, size, count, desc, polls)
+    let mute = speaker_set(ES8311, 0x31, 0x60, polls)
+    let disabled = speaker_set(EXPANDER, 3, latch, polls)
+    if disabled != 0 {
+        let _ = speaker_set(EXPANDER, 3, latch, polls)
+    }
+    let stop = speaker_stop(polls)
+    // Never disconnect clocks after an unconfirmed DMA abort.
+    if stop == 0 && result != -5 {
+        if BoardHal.claim_output(10, 0, 0, 0) != 0 { return -10 }
+    }
+    if mute != 0 || disabled != 0 || stop != 0 { return -10 }
+    result
+}

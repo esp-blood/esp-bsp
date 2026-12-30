@@ -1,0 +1,149 @@
+namespace watcher
+
+extern service BoardHal {
+    fn claim_input(pin: i32, pull: i32) -> i32 = "esp32s3_gpio_claim_input"
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 = "esp32s3_gpio_claim_output"
+    fn read(pin: i32) -> i32 = "esp32s3_gpio_read"
+    fn enable() -> i32 = "esp32s3_i2c0_enable"
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 = "esp32s3_i2c0_init"
+    fn route(scl: i32, sda: i32) -> i32 = "esp32s3_i2c0_route"
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 = "esp32s3_i2c0_read_reg"
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 = "esp32s3_i2c0_write_reg"
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 = "esp32s3_pwm_channel_start"
+    fn stop_pwm(ch: i32, timer: i32) -> i32 = "esp32s3_pwm_channel_stop"
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 = "esp32s3_pwm_channel_route"
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 = "esp32s3_pwm_channel_duty"
+}
+
+// Seeed-Studio/SenseCAP-Watcher-Firmware 8e37f7cc, components/sensecap-watcher/
+// include/sensecap-watcher.h and sensecap-watcher.c, bsp_i2c_bus_init.
+// The vendor disables internal pulls on I2C0. Verify external pull-ups first.
+priv const SDA: i32 = 47
+priv const SCL: i32 = 48
+
+priv fn release_line(pin: i32) -> i32 needs { BoardHal } {
+    BoardHal.claim_output(pin, 1, 1, 0)
+}
+
+@export("watcher_bus_init")
+pub fn bus_init() -> i32 needs { BoardHal } {
+    let data = release_line(SDA)
+    if data != 0 { return data }
+    let clock = release_line(SCL)
+    if clock != 0 { return clock }
+    let sda = BoardHal.read(SDA)
+    if sda < 0 { return sda }
+    let scl = BoardHal.read(SCL)
+    if scl < 0 { return scl }
+    if sda != 1 || scl != 1 { return -8 }
+    let gate = BoardHal.enable()
+    if gate != 0 { return gate }
+    // IDF v6.0.2 soc/esp32s3/include/soc/clk_tree_defs.h, external XTAL.
+    // Seeed 8e37f7cc sensecap-watcher.h BSP_GENERAL_I2C_CLK.
+    let setup = BoardHal.init(40000000, 400000)
+    if setup != 0 { return setup }
+    BoardHal.route(SCL, SDA)
+}
+
+// Seeed 8e37f7cc bsp_io_expander_init selects PCA9535 address 001.
+// CodeCraft e9305c77 bsp_io_expander.c confirms 0x21. Register indices,
+// polarity and input direction follow TI PCA9535 SCPS129K section 8.3.2.3.
+priv const EXPANDER: i32 = 0x21
+
+// Seeed 8e37f7cc BSP_KNOB_BTN and bsp_knob_indev_init, P0.3 active low.
+@export("watcher_button")
+pub fn button(polls: i32) -> i32 needs { BoardHal } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let config = BoardHal.read_reg(EXPANDER, 6, polls)
+    if config < 0 { return config }
+    if (config & 8) == 0 { return -8 }
+    let polarity = BoardHal.read_reg(EXPANDER, 4, polls)
+    if polarity < 0 { return polarity }
+    let level = BoardHal.read_reg(EXPANDER, 0, polls)
+    if level < 0 { return level }
+    if ((level ^ polarity) & 8) == 0 { 1 } else { 0 }
+}
+
+// Seeed 8e37f7cc BSP_PWR_LCD and BSP_PWR_START_UP. P1.1 supplies LCD and
+// touch. TI PCA9535 SCPS129K Tables 8-5 and 8-7. Preload the output latch
+// before enabling output. The caller must hold the bus across all operations.
+@export("watcher_lcd_power_on")
+pub fn lcd_power_on(polls: i32) -> i32 needs { BoardHal } {
+    if polls < 1 || polls > 65535 { return -1 }
+    let output = BoardHal.read_reg(EXPANDER, 3, polls)
+    if output < 0 { return output }
+    let config = BoardHal.read_reg(EXPANDER, 7, polls)
+    if config < 0 { return config }
+    let next_output = output | 2
+    let next_config = config & 253
+    if output != next_output {
+        let latch = BoardHal.write_reg(EXPANDER, 3, next_output, polls)
+        if latch != 0 { return latch }
+    }
+    let latched = BoardHal.read_reg(EXPANDER, 3, polls)
+    if latched < 0 { return latched }
+    if latched != next_output { return -8 }
+    if config != next_config {
+        let enable = BoardHal.write_reg(EXPANDER, 7, next_config, polls)
+        if enable != 0 { return enable }
+    }
+    let direction = BoardHal.read_reg(EXPANDER, 7, polls)
+    if direction < 0 { return direction }
+    if direction == next_config { 0 } else { -8 }
+}
+
+// Seeed 8e37f7cc sensecap-watcher.h, BSP_KNOB_A and BSP_KNOB_B.
+// Release JTAG first. Require externally biased inputs.
+priv const PHASE_A: i32 = 41
+priv const PHASE_B: i32 = 42
+
+@export("watcher_wheel_init")
+pub fn wheel_init() -> i32 needs { BoardHal } {
+    let a = BoardHal.claim_input(PHASE_A, 0)
+    if a != 0 { return a }
+    BoardHal.claim_input(PHASE_B, 0)
+}
+
+@export("watcher_wheel_read")
+pub fn wheel_read() -> i32 needs { BoardHal } {
+    let a = BoardHal.read(PHASE_A)
+    if a < 0 { return a }
+    let b = BoardHal.read(PHASE_B)
+    if b < 0 { return b }
+    let again = BoardHal.read(PHASE_A)
+    if again < 0 { return again }
+    if a != again || a > 1 || b > 1 { return -8 }
+    (a << 1) | b
+}
+
+// Match CodeCraft e9305c77 bsp_knob.c PCNT A/B edge and level actions.
+// The sequence 00, 10, 11, 01, 00 counts up. Two changing bits lose direction.
+@export("watcher_wheel_step")
+pub fn wheel_step(previous: i32, current: i32) -> i32 {
+    if previous < 0 || previous > 3 || current < 0 || current > 3 { return -2 }
+    let changed = previous ^ current
+    if changed == 0 { return 0 }
+    if changed == 3 { return -3 }
+    if ((current >> 1) ^ (previous & 1)) == 1 { 1 } else { -1 }
+}
+
+// Seeed 8e37f7cc BSP_LCD_GPIO_BL, DRV_LCD_LEDC_CH, bsp_lcd_backlight_init
+// and bsp_lcd_brightness_set. Use timer 1 with active-high 10-bit output.
+priv const BACKLIGHT: i32 = 8
+
+@export("watcher_backlight_init")
+pub fn backlight_init() -> i32 needs { BoardHal } {
+    // A second init must fail before disconnecting an active matrix output.
+    let started = BoardHal.start_pwm(1, 1, 5000, 0)
+    if started != 0 { return started }
+    let pad = BoardHal.claim_output(BACKLIGHT, 0, 0, 0)
+    let result = if pad == 0 { BoardHal.route_pwm(1, 1, BACKLIGHT) } else { pad }
+    if result != 0 { let _ = BoardHal.stop_pwm(1, 1) }
+    result
+}
+
+@export("watcher_backlight_set")
+pub fn backlight_set(percent: i32) -> i32 needs { BoardHal } {
+    let level = if percent < 0 { 0 } else if percent > 100 { 100 } else { percent }
+    BoardHal.duty_pwm(1, 1, (level * 1024) / 100)
+}

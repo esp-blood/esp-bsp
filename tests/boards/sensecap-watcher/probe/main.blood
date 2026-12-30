@@ -1,0 +1,29 @@
+namespace board_probe
+
+extern service Board {
+    fn step(previous: i32, current: i32) -> i32 = "watcher_wheel_step"
+    fn word(value: u32, count: i32, polls: i32) -> i32 = "esp_println_word"
+    fn end(polls: i32) -> i32 = "esp_println_end"
+}
+
+// QEMU has no Watcher peripherals. Exercise pure decoding and the UART only.
+@c_fn("blood_main", signal_safe: true)
+pub fn boot() -> i32 needs { Board } {
+    if Board.step(0, 2) != 1 || Board.step(2, 0) != -1 { return -1 }
+    if Board.step(1, 1) != 0 || Board.step(0, 3) != -3 { return -2 }
+    if Board.step(0, 4) != -2 { return -3 }
+    if Board.word(0x43544157u32, 4, 65535) != 0 { return -4 }
+    if Board.word(0x20524548u32, 4, 65535) != 0 { return -5 }
+    if Board.word(0x20505342u32, 4, 65535) != 0 { return -6 }
+    if Board.word(0x4b4fu32, 2, 65535) != 0 { return -7 }
+    Board.end(65535)
+}
+
+extern service Roots {
+    @c_symbol("blood_main") fn boot() -> std.ffi.CFn<fn() -> i32>
+}
+
+@export("probe_anchor")
+pub fn anchor() -> u64 needs { Roots } {
+    Roots.boot().raw()
+}
