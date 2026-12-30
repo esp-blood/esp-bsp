@@ -3,8 +3,7 @@
 ## Source preview
 
 The v0.1.0-alpha scope is experimental source for one standard Watcher
-configuration on ESP32-S3 CPU0. Its PCB revision is unknown. Keep the
-repositories private until the owner explicitly approves publication.
+configuration on ESP32-S3 CPU0. Its PCB revision is unknown.
 Exclude vendor tables, generated packages, device logs and firmware images.
 
 - Run the [board checks](watcher.md#board-checks) against [sdk.rev](../sdk.rev).

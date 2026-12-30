@@ -1,31 +1,40 @@
 # esp-bsp v0.1.0-alpha
 
-**Private draft · Source only · ESP32-S3**
+**Source only · SenseCAP Watcher · ESP32-S3**
 
-The first native package targets a standard SenseCAP Watcher with
-ESP32-S3. It covers the expander, wheel and button, backlight, display,
-touch, battery hold, raw ADC samples and audio. Physical image packing
-and verification live beside the drivers.
+This first Blood board support package runs without ESP-IDF. It includes
+[drivers](boards/sensecap-watcher) for the I²C expander, wheel, button,
+backlight, SPD2010 display and touch, battery hold, raw ADC samples and
+audio. The [Watcher demo](https://github.com/esp-blood/demos) shows how
+to use them together.
 
-## Migration and limits
+## Run the checks
 
-Use [sdk.rev](sdk.rev) to select esp-hal and that SDK's `tools.rev` to
-select [esp-tools](https://github.com/esp-blood/esp-tools). Host tests,
-panel staging and Watcher image checks now run as Blood packages through
-`esp run`. Start with `esp run tests/check host`. Run the
-[board checks](docs/watcher.md#board-checks) with and without the
-[optional panel input](docs/watcher-panel.md#optional-startup-input-and-host-replay).
-The source tree omits the vendor table. A display image embeds its records.
-The [physical image](docs/watcher-flash.md) is constrained to S3 revision
-v0.2 and a 32 MiB flash layout. Offset zero overwrites the bootloader.
+Follow the [host setup](README.md#test-the-drivers-without-a-board)
+for Blood 0.0.27. Use [sdk.rev](sdk.rev) to select esp-hal and that SDK's
+`tools.rev` to select [esp-tools](https://github.com/esp-blood/esp-tools).
+Host tests, panel staging and image checks run through `esp run`.
 
-The [observations](docs/qualification.md) concern one device of unknown
-PCB revision. No Watcher Plus, other PCB, battery calibration, audio quality
-or endurance claim is included. Application logic and bench procedures live
-in [demos](https://github.com/esp-blood/demos).
+Start with `esp run tests/check host`. Repeat the
+[host and QEMU checks](docs/watcher.md#board-checks) with and without
+the [optional SPD2010 input](docs/watcher-panel.md#optional-startup-input-and-host-replay).
+The repository excludes the vendor table. A display build embeds its
+[408 startup records](docs/licensing.md).
 
-## Distribution
+## Hardware evidence and limits
 
-See [current terms](LICENSE.md) and [third-party notices](THIRD_PARTY.md).
-The proposed dual license for original work is `MIT OR Apache-2.0`.
-This draft grants no permission to publish.
+On one standard Watcher, the [operator](https://github.com/esp-blood/demos/blob/v0.1.0-alpha/docs/watcher-validation.md#operator-check-after-the-tool-migration)
+confirmed the display, wheel and slider adjustments, the 50% brightness
+reset and the two-note chime. The PCB revision is unknown. The
+[bench record](docs/qualification.md) leaves Watcher Plus, other PCB
+revisions, battery calibration, audio quality and endurance unverified.
+
+Keep QEMU images off hardware. The [physical image profile](docs/watcher-flash.md)
+targets ESP32-S3 silicon v0.2 with 32 MiB flash. Writing at offset zero
+replaces the bootloader and bypasses the previous OTA flow. Vendor
+recovery is untested. This release contains no firmware images.
+
+## License
+
+Original source is available under [MIT OR Apache-2.0](LICENSE.md).
+See [third-party notices](THIRD_PARTY.md) for separate terms.

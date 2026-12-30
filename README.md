@@ -1,25 +1,37 @@
-# esp-bsp
+# esp-bsp · SenseCAP Watcher drivers for ESP32-S3
 
-<a href="README.zh_CN.md">简体中文</a> · [Release notes](RELEASE_NOTES.md) · [CI](docs/ci.md)
+<a href="README.zh_CN.md">简体中文</a> · [Release notes](RELEASE_NOTES.md) · [Board guide](docs/watcher.md) · [CI](docs/ci.md)
 
-**Native Blood board support for the ESP32-S3 SenseCAP Watcher.**
-The [drivers](boards/sensecap-watcher) connect the display, touch controller,
-wheel, power and audio hardware to [esp-hal](https://github.com/esp-blood/esp-hal).
-The [Watcher demo](https://github.com/esp-blood/demos/blob/main/docs/native.md)
-owns the UI and runs without ESP-IDF.
+This Blood board support package (BSP) drives the SenseCAP Watcher
+without ESP-IDF. The [drivers](boards/sensecap-watcher) use
+[esp-hal](https://github.com/esp-blood/esp-hal) for the SPD2010 display
+and touch controller, wheel, button, power and audio. To see them work
+together, start with the [Watcher demo](https://github.com/esp-blood/demos/blob/v0.1.0-alpha/docs/native.md).
 
-> **v0.1.0-alpha · Private source preview.** The [bench record](docs/qualification.md)
+> **v0.1.0-alpha · Source only.** The [bench record](docs/qualification.md)
 > covers one standard Watcher with an unknown PCB revision. Watcher Plus,
 > other PCB revisions and long-duration operation remain unverified.
 
 ## Test the drivers without a board
 
-On Apple Silicon macOS, use Bash, Git, Xcode Command Line Tools and
-[Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#prepare-a-clean-cache).
-Start in the esp-bsp root with trusted private checkouts of esp-hal and
-[esp-tools](https://github.com/esp-blood/esp-tools) alongside it. Use the
-[SDK revision](sdk.rev) and the esp-tools commit in that SDK's `tools.rev`.
-The commands below check the launcher revision before running the tests.
+Use Bash, Git and Xcode Command Line Tools on Apple Silicon macOS.
+In an empty directory, clone each repository at the alpha tag.
+The [SDK pin](sdk.rev) selects esp-hal, whose `tools.rev` selects [esp-tools](https://github.com/esp-blood/esp-tools).
+
+```bash
+set -eo pipefail
+git clone --branch v0.1.0-alpha https://github.com/esp-blood/esp-hal.git
+git clone --branch v0.1.0-alpha https://github.com/esp-blood/esp-tools.git
+git clone --branch v0.1.0-alpha https://github.com/esp-blood/esp-bsp.git
+cd esp-bsp
+git -C ../esp-hal switch --detach "$(cat sdk.rev)"
+git -C ../esp-tools switch --detach "$(cat ../esp-hal/tools.rev)"
+```
+
+From the SDK root, install [host Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/v0.1.0-alpha/docs/build.md#prepare-a-clean-cache)
+and return to the esp-bsp root. If you already have the repositories,
+use a clean esp-tools checkout at the selected revision. The commands
+below check that revision before running the tests.
 
 ```bash
 set -eo pipefail
@@ -31,28 +43,32 @@ esp run tools/ci/check
 esp run tests/check host
 ```
 
-The [test runner](tests/check) exports the pinned SDK from the local clone.
-Adjust `ESP_BLOOD_ROOT` if the SDK lives elsewhere. The Blood tests simulate
-peripherals and inject bus faults. The [integration check](tests/boards/sensecap-watcher/integration.blood)
-exercises the Blood HAL with simulated register access.
+The [test runner](tests/check/main.blood) exports the pinned SDK commit
+from the local clone. Adjust `ESP_BLOOD_ROOT` if the SDK lives elsewhere.
+Host tests simulate peripherals and inject bus faults. The
+[integration test](tests/boards/sensecap-watcher/integration.blood)
+runs the Blood HAL with simulated register access.
 
 ## Boot the test in QEMU
 
-[Install the standalone tools](https://github.com/esp-blood/esp-hal/blob/main/docs/standalone.md#prepare-the-tools)
-in the SDK checkout. Keep that shell open and return to the esp-bsp root.
+In the SDK checkout, [prepare the standalone tools](https://github.com/esp-blood/esp-hal/blob/v0.1.0-alpha/docs/standalone.md#prepare-the-tools).
+If the cache already contains host Blood, resume manual setup at Espressif
+LLVM. The automated installer needs a fresh cache. Return to the esp-bsp
+root in the same shell.
 
 ```bash
 esp run tests/check esp32s3
 esp run tests/check image
 ```
 
-Look for `WATCHER BSP OK` in QEMU. This checks wheel decoding and boot.
-The image test checks packing and rejection of malformed inputs offline.
+Look for `WATCHER BSP OK` in QEMU. The probe tests boot and wheel decoding.
+The image check packs test files and rejects malformed inputs offline.
 Neither command opens a serial port.
 
-To replay all 408 panel initialization records on the host and build the
-probe with the same data, [prepare the pinned SPD2010 file](docs/watcher-panel.md#optional-startup-input-and-host-replay)
-and set `PANEL_SOURCE` to its absolute path. The file supplies data only.
+The default tests need no vendor data. To replay all 408 panel startup
+records on the host and build the probe with the same data,
+[prepare the pinned SPD2010 file](docs/watcher-panel.md#optional-startup-input-and-host-replay)
+and set `PANEL_SOURCE` to its absolute path.
 
 ```bash
 esp run tests/check host --panel-source "$PANEL_SOURCE"
@@ -68,12 +84,17 @@ esp run tests/check esp32s3 --panel-source "$PANEL_SOURCE"
 | Play a cue or sample a level | [Speaker](docs/watcher-audio.md) and [microphone](docs/watcher-mic.md) |
 | Pack and inspect a physical image | [ROM image and recovery](docs/watcher-flash.md) |
 
-Keep QEMU images off hardware. Writing the physical image at offset zero
-replaces the bootloader and bypasses the previous OTA flow. Vendor recovery
-has not been tested.
+During the [operator check](https://github.com/esp-blood/demos/blob/v0.1.0-alpha/docs/watcher-validation.md#operator-check-after-the-tool-migration),
+the display worked and both the wheel and slider adjusted brightness.
+A short press restored 50%. Tapping the red drop played two notes.
+
+**Never flash a QEMU image.** The physical profile targets ESP32-S3
+silicon v0.2 with 32 MiB flash. Writing at offset zero replaces the
+bootloader and bypasses the previous OTA flow. Vendor recovery is untested.
+Confirm the board, port and write authorization before any device write.
 
 ## License
 
-[Private terms](LICENSE.md) apply. The proposed license for eligible original
-work is `MIT OR Apache-2.0`, pending owner approval. Keep vendor data and
-firmware out of source distributions.
+Original source is available under [MIT OR Apache-2.0](LICENSE.md).
+Keep vendor data and firmware out of source distributions. See
+[third-party notices](THIRD_PARTY.md) and [panel data terms](docs/licensing.md).
