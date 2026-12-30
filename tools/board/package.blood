@@ -1,0 +1,4 @@
+Package {
+    name: "board"
+    caps: [.Env, .Fs, .Stdio, .Process]
+}

@@ -12,21 +12,25 @@
 
 ## 无需开发板，先在主机上测试驱动
 
-在 Apple Silicon Mac 上准备 Bash、Git、Python 3.12、C 编译器和
+在 Apple Silicon Mac 上准备 Bash、Git、Xcode 命令行工具和
 [Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#prepare-a-clean-cache)。
-需要两个私有仓库的访问权限。将它们克隆到同一目录下。
+将可信的 esp-hal 和 [esp-tools](https://github.com/esp-blood/esp-tools)
+私有仓库放在 esp-bsp 的同级目录。使用[锁定的 SDK 版本](sdk.rev)及该版本
+`tools.rev` 指定的 esp-tools 提交。在 esp-bsp 根目录运行以下命令，先核对工具版本再测试。
 
 ```bash
-git clone https://github.com/esp-blood/esp-hal.git
-git clone https://github.com/esp-blood/esp-bsp.git
-cd esp-bsp
+set -eo pipefail
 export ESP_BLOOD_ROOT="$PWD/../esp-hal"
-python3 tests/check-watcher-bsp.py host
+tools_rev=$(git -C "$ESP_BLOOD_ROOT" show "$(cat sdk.rev):tools.rev")
+test "$(git -C ../esp-tools rev-parse HEAD)" = "$tools_rev"
+export PATH="$PWD/../esp-tools/bin:$PATH"
+esp run tools/ci/check
+esp run tests/check host
 ```
 
-测试脚本从本地仓库导出[锁定的 SDK 提交](sdk.rev)。若 SDK 位于其他位置，
-请调整 `ESP_BLOOD_ROOT`。主机测试模拟外设并注入总线故障。
-[集成测试](tests/boards/sensecap-watcher/integration.c)还会通过模拟寄存器访问来检查 Blood HAL。
+[测试工具](tests/check)从本地仓库导出锁定的 SDK 提交。若 SDK 位于其他位置，
+请调整 `ESP_BLOOD_ROOT`。Blood 主机测试模拟外设并注入总线故障。
+[集成测试](tests/boards/sensecap-watcher/integration.blood)通过模拟寄存器访问来检查 Blood HAL。
 
 ## 在 QEMU 中启动测试程序
 
@@ -34,19 +38,20 @@ python3 tests/check-watcher-bsp.py host
 保留当前终端环境并返回 esp-bsp 根目录。
 
 ```bash
-python3 tests/check-watcher-bsp.py esp32s3
-python3 tests/check-watcher-image.py
+esp run tests/check esp32s3
+esp run tests/check image
 ```
 
 QEMU 输出 `WATCHER BSP OK` 表示启动和滚轮解码检查通过。
 镜像测试离线检查打包流程，并确认能拒绝损坏的输入。两个命令均不会打开串口。
 
-如需覆盖全部 408 条屏幕初始化记录，[准备指定版本的 SPD2010 文件](docs/watcher-panel.md#optional-startup-input-and-host-replay)，
+如需在主机上回放全部 408 条屏幕初始化记录，并使用相同数据构建测试程序，
+请[准备指定版本的 SPD2010 文件](docs/watcher-panel.md#optional-startup-input-and-host-replay)，
 将 `PANEL_SOURCE` 设为其绝对路径。该文件仅提供数据。
 
 ```bash
-python3 tests/check-watcher-bsp.py host --panel-source "$PANEL_SOURCE"
-python3 tests/check-watcher-bsp.py esp32s3 --panel-source "$PANEL_SOURCE"
+esp run tests/check host --panel-source "$PANEL_SOURCE"
+esp run tests/check esp32s3 --panel-source "$PANEL_SOURCE"
 ```
 
 ## 接入应用

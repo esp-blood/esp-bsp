@@ -9,8 +9,12 @@ and verification live beside the drivers.
 
 ## Migration and limits
 
-Use [sdk.rev](sdk.rev) to select esp-hal. Run [board checks](docs/watcher.md#board-checks)
-with and without the [optional panel input](docs/watcher-panel.md#optional-startup-input-and-host-replay).
+Use [sdk.rev](sdk.rev) to select esp-hal and that SDK's `tools.rev` to
+select [esp-tools](https://github.com/esp-blood/esp-tools). Host tests,
+panel staging and Watcher image checks now run as Blood packages through
+`esp run`. Start with `esp run tests/check host`. Run the
+[board checks](docs/watcher.md#board-checks) with and without the
+[optional panel input](docs/watcher-panel.md#optional-startup-input-and-host-replay).
 The source tree omits the vendor table. A display image embeds its records.
 The [physical image](docs/watcher-flash.md) is constrained to S3 revision
 v0.2 and a 32 MiB flash layout. Offset zero overwrites the bootloader.

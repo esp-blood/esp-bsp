@@ -7,10 +7,13 @@ Begin with `git status --short --branch` and preserve unrelated edits.
 
 Follow the [board checks](docs/watcher.md#board-checks) and
 [qualification criteria](docs/qualification.md). Cite hardware facts at their use.
-Preserve unknown revisions. Run `python3 tools/ci/check.py` and the relevant
-[native checks](docs/ci.md) with and without optional initialization data.
+Preserve unknown revisions. Use Blood for board tools and host tests.
+Run `esp run tools/ci/check` and the relevant [native checks](docs/ci.md).
+For each applicable host or ESP32-S3 profile, run with and without optional
+panel data.
 Keep applications in demos and general peripheral interfaces in esp-hal.
-Verify the exact revision in `sdk.rev` before updating dependent applications.
+Verify the exact SDK revision in `sdk.rev` and its esp-tools pin in
+`tools.rev` before updating dependent applications.
 
 ## Work in small verified steps
 

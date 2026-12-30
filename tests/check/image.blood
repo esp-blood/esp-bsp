@@ -1,0 +1,75 @@
+namespace watcher_check
+
+// docs/watcher-flash.md. Expect this two-segment fixture to target the
+// Watcher S3 v0.2, DIO 32 MiB at 40 MHz. The entry address comes from ELF.
+priv fn watcher_header(bin: [u8]) -> bool {
+    bin.len() >= 24 && bin[..4] == b"\xe9\x02\x02\x50" &&
+        bin[8..24] == b"\xee\x00\x00\x00\x09\x00\x00\x02\x00\x02\x00\x00\x00\x00\x00\x01"
+}
+
+// Build with the pinned startup and linker script. Never install this fixture.
+priv fn fixture(sdk: str, work: str, elf: str, padding: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    let source = "$work/entry.S"
+    let rt = "$sdk/esp-rt/esp32s3"
+    std.sys.write_text(source, ".section .text,\"ax\"
+.global blood_main
+blood_main:
+    entry a1, 32
+    movi a2, 0
+    retw.n
+    .space $padding
+.section .note.GNU-stack,\"\",@progbits
+")?
+    run(command("xtensa-esp32s3-elf-gcc", ["-nostdlib", "-static", "-Wl,--gc-sections,--fatal-warnings",
+        "-T", "$rt/ram.ld", "$rt/start.S", source, "-o", elf.clone()]))?
+}
+
+priv fn no_image(ctx: Context, elf: str, out: str, label: str)
+    needs { std.sys.Fs, std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let _ = reject(command(ctx.esp, ["run", "${ctx.root}/tools/board", "pack", elf.clone(), out.clone()]), label)?
+    require(!std.sys.Fs.exists(out)?, "wrote image for $label")?
+}
+
+priv fn image(ctx: Context)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    let Context { esp, root, sdk, work } = ctx
+    let tool = "$root/tools/board"
+    let elf = "$work/test.elf"
+    let bin = "$work/test.bin"
+    fixture(sdk, work, elf, 0)?
+    let pack = command(esp, ["run", tool.clone(), "pack", elf.clone(), bin.clone()])
+    run(pack)?
+    run(command(esp, ["run", tool.clone(), "verify", elf.clone(), bin.clone()]))?
+    // The verifier recomputes SHA-256 after each mutation, and repairs the
+    // checksum on the changed payload to isolate comparison against the ELF.
+    run(command(esp, ["verify", "--self-test", elf.clone(), bin.clone(), "--profile", "80", "2", "2", "32767"]))?
+    let original = std.sys.Fs.read(elf)?
+    let blob = std.sys.Fs.read(bin)?
+    require(watcher_header(blob), "unexpected Watcher header")?
+    let _ = reject(pack, "overwrite of existing image")?
+    require(std.sys.Fs.read(bin)? == blob, "replaced existing file")?
+
+    let qemu = "$work/qemu.bin"
+    run(command(esp, ["pack", elf.clone(), qemu.clone()]))?
+    run(command(esp, ["verify", elf.clone(), qemu.clone()]))?
+    let _ = reject(command(esp, ["verify", elf.clone(), bin]), "Watcher image under QEMU profile")?
+    let _ = reject(command(esp, ["run", tool.clone(), "verify", elf.clone(), qemu]), "QEMU image under Watcher profile")?
+
+    let out = "$work/rejected.bin"
+    std.sys.Fs.write_atomic(elf, original[..24])?
+    no_image(ctx, elf, out, "truncated ELF")?
+    std.sys.Fs.write(elf, blob)?
+    no_image(ctx, elf, out, "image as ELF")?
+    // Change only p_flags in the first program header. The section table
+    // still describes a valid-looking program.
+    let ph = std.bytes.load_u32_le(original, 28).to_u64()
+    original.put_u32_le(ph + 24, 7)
+    std.sys.Fs.write(elf, original)?
+    no_image(ctx, elf, out, "writable executable segment")?
+    fixture(sdk, work, elf, 0x8000)?
+    no_image(ctx, elf, out, "oversized image")?
+    std.sys.Stdio.write_out("Watcher packaging, profile separation, ELF rejection and size cap passed\n")?
+}

@@ -27,8 +27,8 @@ the board before trying again. The routine performs no addressed transfer
 or automatic device reset. Recovery clocks can advance an interrupted
 operation. Recheck affected outputs before retrying any previous write.
 
-The [host test](../tests/boards/sensecap-watcher/recovery.c) checks releases
+The [host test](../tests/boards/sensecap-watcher/recovery.blood) checks releases
 at all nine pulse positions, idle and held lines, STOP ordering, timer wrap,
-stall and capture failures. Run `python3 tests/check-watcher-bsp.py host`.
+stall and capture failures. Run `esp run tests/check host`.
 Only measurements with the intended board and power arrangement establish
 electrical timing and observed recovery.

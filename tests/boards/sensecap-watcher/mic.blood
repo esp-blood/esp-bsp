@@ -1,0 +1,149 @@
+namespace watcher
+
+// Seeed 8e37f7cc sensecap-watcher.h, schematic 3ca69aef U11 and U13.
+// Everest ES7243E rev 2.0 pp. 13–26. ESP32-S3 TRM §3.4.6 for DMA ranges.
+priv const MIC_SRC: u32 = 0x3fcb0000u32
+priv const MIC_BUF: u32 = 0x3fcb2000u32
+priv const MIC_POLLS: i32 = 150
+
+@derive(Copy)
+priv struct MicState {
+    reg: [i32; 256] = [0i32; 256],
+    reads: i32 = 0,
+    writes: i32 = 0,
+    calls: i32 = 0,
+    claimed: bool = false,
+    dma: bool = false,
+    fault: i32 = 0,
+    mismatch: bool = false,
+}
+
+priv fn MicState.new() -> MicState {
+    let hw = MicState {}
+    hw.reg[0xfd] = 0x7a
+    hw.reg[0xfe] = 0x43
+    hw.reg[0x16] = 255
+    hw.reg[0x0b] = 0xc0
+    hw
+}
+
+priv fn MicState.stopped(hw: MicState) {
+    assert (hw.reg[0x0b] & 0xc0) == 0xc0 && hw.reg[0x16] == 255
+    assert hw.reg[0] == 0x1e && hw.reg[1] == 0 && hw.reg[0x17] == 0
+}
+
+priv fn unexpected_mic_call() -> i32 {
+    assert false
+    -1
+}
+
+
+priv layer MicFake(bus: std.cell.Cell<MicState>): BoardHal, MicBus {
+    fn claim_input(pin: i32, pull: i32) -> i32 {
+        let hw = bus.get()
+        assert pin == 15 && pull == 0 && !hw.claimed
+        hw.claimed = true
+        bus.set(hw)
+        0
+    }
+
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 {
+        assert address == 0x14 && reg >= 0 && reg < 256 && polls == MIC_POLLS
+        let hw = bus.get()
+        hw.reads += 1
+        hw.calls += 1
+        bus.set(hw)
+        if hw.calls == hw.fault { return -6 }
+        let value = hw.reg[reg.to_u32()]
+        if hw.mismatch && reg == 0x0b { value ^ 1 } else { value }
+    }
+
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 {
+        let hw = bus.get()
+        assert address == 0x14 && reg >= 0 && reg < 0xfd && polls == MIC_POLLS
+        assert hw.reads >= 2 && hw.claimed && value >= 0 && value <= 255
+        hw.writes += 1
+        hw.calls += 1
+        // The codec may have accepted the write before the ACK was lost.
+        hw.reg[reg.to_u32()] = value
+        bus.set(hw)
+        if hw.calls == hw.fault { -6 } else { 0 }
+    }
+
+    fn level(din: i32, src: u32, scratch: u32, polls: i32) -> i32 {
+        let hw = bus.get()
+        assert hw.claimed && din == 15 && src == MIC_SRC && scratch == MIC_BUF && polls == MIC_POLLS
+        assert hw.reg[0] == 0x80 && hw.reg[1] == 0x3a && hw.reg[0x0b] == 0x8c
+        assert hw.reg[0x16] == 0 && hw.reg[0x21] == 0x19 && !hw.dma
+        hw.dma = true
+        hw.calls += 1
+        bus.set(hw)
+        if hw.calls == hw.fault { -5 } else { 857 }
+    }
+
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 { unexpected_mic_call() }
+    fn read(pin: i32) -> i32 { unexpected_mic_call() }
+    fn enable() -> i32 { unexpected_mic_call() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { unexpected_mic_call() }
+    fn route(scl: i32, sda: i32) -> i32 { unexpected_mic_call() }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { unexpected_mic_call() }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { unexpected_mic_call() }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { unexpected_mic_call() }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { unexpected_mic_call() }
+}
+
+priv fn measure(bus: std.cell.Cell<MicState>) -> i32 {
+    provide { MicFake(bus) } { mic_level(MIC_SRC, MIC_BUF, MIC_POLLS) }
+}
+
+priv fn invalid_measurements(bus: std.cell.Cell<MicState>) {
+    provide { MicFake(bus) } {
+        assert mic_level(MIC_SRC, MIC_BUF, 0) == -1
+        assert mic_level(MIC_SRC, MIC_BUF, 65536) == -1
+        assert mic_level(MIC_SRC, MIC_SRC + 4088u32, MIC_POLLS) == -1
+        assert mic_level(0x3fcffffcu32, MIC_BUF, MIC_POLLS) == -1
+        assert mic_level(MIC_SRC, MIC_BUF + 1u32, MIC_POLLS) == -1
+    }
+}
+
+test "Watcher microphone rejects invalid budgets and DMA buffers before I/O" {
+    let bus = std.cell.Cell.new(MicState.new())
+    invalid_measurements(bus)
+    assert bus.get().calls == 0 && !bus.get().claimed
+}
+
+test "Watcher microphone checks both ES7243E ID bytes before claiming GPIO or writing" {
+    for id in [0xfdu32, 0xfeu32] {
+        let initial = MicState.new()
+        initial.reg[id] ^= 1
+        let bus = std.cell.Cell.new(initial)
+        assert measure(bus) == -8
+        assert bus.get().writes == 0 && !bus.get().claimed
+    }
+}
+
+test "Watcher microphone captures the right slot and stops after I2C and DMA faults" {
+    let bus = std.cell.Cell.new(MicState.new())
+    assert measure(bus) == 857
+    let good = bus.get()
+    assert good.dma
+    good.stopped()
+    for fault in 1i32..=good.calls {
+        bus.set(MicState { fault, ..MicState.new() })
+        let result = measure(bus)
+        let hw = bus.get()
+        assert result < 0 && hw.calls >= fault
+        if fault <= 2 {
+            assert hw.writes == 0 && !hw.claimed
+        } else if !hw.dma || result == -5 {
+            hw.stopped()
+        }
+    }
+}
+
+test "Watcher microphone shuts down without DMA after a format mismatch" {
+    let bus = std.cell.Cell.new(MicState { mismatch: true, ..MicState.new() })
+    assert measure(bus) == -8
+    assert !bus.get().dma
+    bus.get().stopped()
+}

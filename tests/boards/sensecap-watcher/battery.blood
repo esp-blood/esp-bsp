@@ -1,0 +1,221 @@
+namespace watcher
+
+// Seeed schematic 3ca69aef, sheets 4 and 10, U19, U3, Q20, Q17/Q18.
+// PCA9535 SCPS129K Table 8-3. The caller owns the entire I2C0 transaction.
+priv const BATTERY_POLLS: i32 = 65535
+priv const HOLD_BIT: i32 = 4
+priv const DIVIDER_BIT: i32 = 128
+priv const TIMER_START: u32 = std.u32.MAX - 20000u32
+
+@derive(Copy)
+priv struct PowerState {
+    reg: [i32; 8] = [0, 0, 0, 6, 0, 0, 0xff, 0xf9],
+    mask: i32 = DIVIDER_BIT,
+    reads: i32 = 0,
+    writes: i32 = 0,
+    fail_write: i32 = 0,
+    reject_write: i32 = 0,
+    fail_adc: i32 = 0,
+    adc_stage: i32 = 0,
+    sample: i32 = 0,
+    conversions: i32 = 0,
+    clock: u32 = TIMER_START,
+    increment: u32 = 10000,
+}
+
+test "battery rejects invalid hold values and poll budgets before any I/O" {
+    provide { PowerExpander, PowerTimer, PowerAdc } {
+        assert battery_status(0) == -1
+        assert battery_hold(2, BATTERY_POLLS) == -1
+        assert battery_hold(0, 0) == -1
+        assert battery_raw(65536) == -1
+        let s = PowerProbe.get()
+        assert s.reads == 0 && s.writes == 0 && s.adc_stage == 0 && s.clock == TIMER_START
+    }
+}
+
+test "battery status accounts for both input polarities and rejects output pins" {
+    provide { PowerExpander } {
+        let input = PowerState {}
+        input.reg[3] = 0xaa
+        input.reg[7] = 0xfd
+        for n in 0i32..16 {
+            input.reg[0] = n & 7
+            input.reg[1] = (n & 8) << 2
+            let charging = if (n & 1) == 0 { 2 } else { 0 }
+            let done = if (n & 2) == 0 { 4 } else { 0 }
+            let vbus = if (n & 4) == 0 { 1 } else { 0 }
+            let expected = (n & 8) | charging | done | vbus
+            for inverted in [0i32, 255] {
+                input.reg[4] = inverted
+                input.reg[5] = inverted
+                PowerProbe.set(input)
+                assert battery_status(BATTERY_POLLS) == (expected ^ (inverted & 15))
+                assert PowerProbe.get().writes == 0
+            }
+        }
+        input.reg[6] = 0xfb
+        PowerProbe.set(input)
+        assert battery_status(BATTERY_POLLS) == -8 && PowerProbe.get().writes == 0
+        input.reg[6] = 0xff
+        input.reg[7] = 0xdd
+        PowerProbe.set(input)
+        assert battery_status(BATTERY_POLLS) == -8 && PowerProbe.get().writes == 0
+    }
+}
+
+test "battery hold changes only P1.2, skips repeated requests and verifies readback" {
+    provide { PowerExpander } {
+        let hold = PowerState { mask: HOLD_BIT }
+        hold.reg[7] = 0xfd
+        for enable in 0i32..=1 {
+            hold.reg[3] = if enable == 1 { 0x82 } else { 0x86 }
+            PowerProbe.set(hold)
+            assert battery_hold(enable, BATTERY_POLLS) == 0
+            let s = PowerProbe.get()
+            assert s.reg[3] == (0x82 | (enable << 2)) && s.reg[7] == 0xf9
+            assert battery_hold(enable, BATTERY_POLLS) == 0 && PowerProbe.get().writes == 2
+        }
+        hold.reg[3] = 0x82
+        hold.reject_write = 1
+        PowerProbe.set(hold)
+        assert battery_hold(1, BATTERY_POLLS) == -8 && PowerProbe.get().writes == 1
+    }
+}
+
+priv fn power_sample(initial: PowerState, expected: i32) -> PowerState {
+    provide { PowerExpander, PowerTimer, PowerAdc } {
+        PowerProbe.set(initial)
+        assert battery_raw(BATTERY_POLLS) == expected
+        let final_state = PowerProbe.get()
+        if expected != -9 {
+            assert final_state.reg[3] == initial.reg[3] && final_state.reg[7] == initial.reg[7]
+        }
+        final_state
+    }
+}
+
+test "battery samples after divider settling across timer wrap and restores all four gate states" {
+    for n in 0i32..4 {
+        let input = PowerState {}
+        input.reg[3] = 6 | ((n & 1) << 7)
+        input.reg[7] = 0x79 | ((n & 2) << 6)
+        input.sample = if (n & 1) == 1 { 4095 } else { 0 }
+        let result = power_sample(input, input.sample)
+        assert result.conversions == 1
+    }
+}
+
+test "battery restores the divider after ADC errors and frozen timer timeout" {
+    let errors: [i32; 3] = [-3, -4, -2]
+    for step in 1i32..=3 {
+        let result = power_sample(PowerState { fail_adc: step }, errors[(step - 1).to_u64()])
+        assert result.adc_stage == step
+    }
+    let timeout = power_sample(PowerState { increment: 0 }, -2)
+    assert timeout.conversions == 0
+}
+
+test "battery reports unknown divider state on each failed write without retry" {
+    for step in 1i32..=4 {
+        let result = power_sample(PowerState { fail_write: step }, -9)
+        assert result.writes == step && result.conversions == (if step > 2 { 1 } else { 0 })
+    }
+}
+
+priv service PowerProbe {
+    fn get() -> PowerState
+    fn set(value: PowerState)
+}
+
+priv layer PowerExpander: BoardHal, PowerProbe {
+    let state: std.cell.Cell<PowerState> = std.cell.Cell.new(PowerState {})
+    fn get() -> PowerState { state.get() }
+    fn set(value: PowerState) { state.set(value) }
+
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 {
+        assert address == 0x21 && reg >= 0 && reg < 8 && polls == BATTERY_POLLS
+        let s = state.get()
+        assert s.fail_write == 0 || s.writes < s.fail_write
+        s.reads += 1
+        state.set(s)
+        s.reg[reg.to_u64()]
+    }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 {
+        assert address == 0x21 && polls == BATTERY_POLLS && (reg == 3 || reg == 7)
+        let s = state.get()
+        assert (s.reg[reg.to_u64()] ^ value) == s.mask
+        if s.mask == HOLD_BIT {
+            assert reg == (if s.writes == 0 { 3 } else { 7 })
+        } else if reg == 7 {
+            // Preload the divider latch before driving, restore direction first.
+            assert (s.reg[3] & DIVIDER_BIT) != 0
+        }
+        s.writes += 1
+        // The device may accept the byte before the HAL reports a failure.
+        if s.writes != s.reject_write { s.reg[reg.to_u64()] = value }
+        state.set(s)
+        if s.writes == s.fail_write { -4 } else { 0 }
+    }
+
+    fn claim_input(pin: i32, pull: i32) -> i32 { assert false; 0 }
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 { assert false; 0 }
+    fn read(pin: i32) -> i32 { assert false; 0 }
+    fn enable() -> i32 { assert false; 0 }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { assert false; 0 }
+    fn route(scl: i32, sda: i32) -> i32 { assert false; 0 }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { assert false; 0 }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { assert false; 0 }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { assert false; 0 }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { assert false; 0 }
+}
+
+priv layer PowerTimer: TouchBus needs { PowerProbe } {
+    fn capture(polls: i32) -> i32 {
+        assert polls == BATTERY_POLLS
+        let s = PowerProbe.get()
+        s.clock = std.u32.wrapping_add(s.clock, s.increment)
+        PowerProbe.set(s)
+        0
+    }
+    fn ticks() -> u32 { PowerProbe.get().clock }
+
+    fn enable() -> i32 { assert false; 0 }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { assert false; 0 }
+    fn route(scl: i32, sda: i32) -> i32 { assert false; 0 }
+    fn query(address: i32, lo: i32, hi: i32, polls: i32) -> i32 { assert false; 0 }
+    fn begin(address: i32, cmd: i32, count: i32) -> i32 { assert false; 0 }
+    fn push(word: u32, count: i32) -> i32 { assert false; 0 }
+    fn commit(polls: i32) -> i32 { assert false; 0 }
+    fn receive(address: i32, count: i32, polls: i32) -> i32 { assert false; 0 }
+    fn pop() -> i32 { assert false; 0 }
+}
+
+// Seeed 8e37f7cc BSP_BAT_ADC_CHAN and startup delay. Attenuation code 3
+// follows the rec1 divider observation in docs/watcher.md (PCB unknown).
+priv layer PowerAdc: BatteryAdc needs { PowerProbe } {
+    fn init() -> i32 {
+        let s = PowerProbe.get()
+        assert s.adc_stage == 0
+        s.adc_stage = 1
+        PowerProbe.set(s)
+        if s.fail_adc == 1 { -3 } else { 0 }
+    }
+    fn pad(channel: i32) -> i32 {
+        let s = PowerProbe.get()
+        assert channel == 2 && s.adc_stage == 1
+        s.adc_stage = 2
+        PowerProbe.set(s)
+        if s.fail_adc == 2 { -4 } else { 0 }
+    }
+    fn read(channel: i32, atten: i32, polls: i32) -> i32 {
+        let s = PowerProbe.get()
+        assert s.adc_stage == 2 && channel == 2 && atten == 3 && polls == BATTERY_POLLS
+        assert (s.reg[3] & DIVIDER_BIT) != 0 && (s.reg[7] & DIVIDER_BIT) == 0
+        assert std.u32.wrapping_sub(s.clock, TIMER_START) >= 50000u32
+        s.conversions += 1
+        s.adc_stage = 3
+        PowerProbe.set(s)
+        if s.fail_adc == 3 { -2 } else { s.sample }
+    }
+}

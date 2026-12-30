@@ -14,22 +14,27 @@ owns the UI and runs without ESP-IDF.
 
 ## Test the drivers without a board
 
-On Apple Silicon macOS, use Bash, Git, Python 3.12, a C compiler and
+On Apple Silicon macOS, use Bash, Git, Xcode Command Line Tools and
 [Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#prepare-a-clean-cache).
-With access to both private repositories, clone them side by side.
+Start in the esp-bsp root with trusted private checkouts of esp-hal and
+[esp-tools](https://github.com/esp-blood/esp-tools) alongside it. Use the
+[SDK revision](sdk.rev) and the esp-tools commit in that SDK's `tools.rev`.
+The commands below check the launcher revision before running the tests.
 
 ```bash
-git clone https://github.com/esp-blood/esp-hal.git
-git clone https://github.com/esp-blood/esp-bsp.git
-cd esp-bsp
+set -eo pipefail
 export ESP_BLOOD_ROOT="$PWD/../esp-hal"
-python3 tests/check-watcher-bsp.py host
+tools_rev=$(git -C "$ESP_BLOOD_ROOT" show "$(cat sdk.rev):tools.rev")
+test "$(git -C ../esp-tools rev-parse HEAD)" = "$tools_rev"
+export PATH="$PWD/../esp-tools/bin:$PATH"
+esp run tools/ci/check
+esp run tests/check host
 ```
 
-The runner exports the [pinned SDK commit](sdk.rev) from the local clone.
-Point `ESP_BLOOD_ROOT` at your SDK if it lives elsewhere. The host tests
-simulate peripherals and inject bus faults. The [integration check](tests/boards/sensecap-watcher/integration.c)
-also exercises the Blood HAL with simulated register access.
+The [test runner](tests/check) exports the pinned SDK from the local clone.
+Adjust `ESP_BLOOD_ROOT` if the SDK lives elsewhere. The Blood tests simulate
+peripherals and inject bus faults. The [integration check](tests/boards/sensecap-watcher/integration.blood)
+exercises the Blood HAL with simulated register access.
 
 ## Boot the test in QEMU
 
@@ -37,20 +42,21 @@ also exercises the Blood HAL with simulated register access.
 in the SDK checkout. Keep that shell open and return to the esp-bsp root.
 
 ```bash
-python3 tests/check-watcher-bsp.py esp32s3
-python3 tests/check-watcher-image.py
+esp run tests/check esp32s3
+esp run tests/check image
 ```
 
 Look for `WATCHER BSP OK` in QEMU. This checks wheel decoding and boot.
 The image test checks packing and rejection of malformed inputs offline.
 Neither command opens a serial port.
 
-To exercise all 408 panel initialization records, [prepare the pinned SPD2010 file](docs/watcher-panel.md#optional-startup-input-and-host-replay)
+To replay all 408 panel initialization records on the host and build the
+probe with the same data, [prepare the pinned SPD2010 file](docs/watcher-panel.md#optional-startup-input-and-host-replay)
 and set `PANEL_SOURCE` to its absolute path. The file supplies data only.
 
 ```bash
-python3 tests/check-watcher-bsp.py host --panel-source "$PANEL_SOURCE"
-python3 tests/check-watcher-bsp.py esp32s3 --panel-source "$PANEL_SOURCE"
+esp run tests/check host --panel-source "$PANEL_SOURCE"
+esp run tests/check esp32s3 --panel-source "$PANEL_SOURCE"
 ```
 
 ## Connect an application

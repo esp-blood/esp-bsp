@@ -1,0 +1,42 @@
+namespace watcher_check
+
+test "the panel option belongs only to a board check" {
+    assert parse(["host"])?.panel == ""
+    assert parse(["esp32s3", "--panel-source", "path with space"])?.panel == "path with space"
+    assert parse(["image"])?.profile == "image"
+    assert (try parse([])) is .Err(_)
+    assert (try parse(["other"])) is .Err(_)
+    assert (try parse(["image", "--panel-source", "unused"])) is .Err(_)
+    assert (try parse(["host", "--panel-source"])) is .Err(_)
+    assert (try parse(["host", "--other", "unused"])) is .Err(_)
+    assert (try parse(["esp32s3", "--panel-source", ""])) is .Err(_)
+}
+
+test "HAL drift changes only the GPIO argument type" {
+    let header = "extern int32_t esp32s3_gpio_read(int32_t pin);\nextern int32_t other(int32_t n);"
+    assert drift(header)? == "extern int32_t esp32s3_gpio_read(uint32_t pin);\nextern int32_t other(int32_t n);"
+    assert (try drift("extern int32_t other(int32_t n);")) is .Err(_)
+}
+
+test "the probe retains every exported entry without any anchors or allocator" {
+    let entries = exports("#pragma once\nextern int32_t watcher_button(void);\nextern uint32_t watcher_second(int32_t x);")?
+    assert entries == ["watcher_button", "watcher_second"]
+    assert (try exports("#pragma once\n")) is .Err(_)
+    let nm = "40378722 T watcher_button\n40378742 T watcher_second\n"
+    verify_symbols(nm, entries)?
+    assert (try verify_symbols("40378722 T watcher_button\n", entries)) is .Err(_)
+    for banned in ["entry_roots", "probe_anchor", "esp_alloc_region"] {
+        assert (try verify_symbols("${nm}40378000 T $banned\n", entries)) is .Err(_)
+    }
+}
+
+test "the fixture header pins both full revision fields" {
+    let header = b"\xe9\x02\x02\x50\x70\x84\x37\x40\xee\x00\x00\x00\x09\x00\x00\x02\x00\x02\x00\x00\x00\x00\x00\x01"
+    assert watcher_header(header)
+    assert !watcher_header(header[..23])
+    for i in 0..24u64 {
+        let changed = header
+        changed[i] ^= 1
+        assert watcher_header(changed) == (i >= 4 && i < 8)
+    }
+}

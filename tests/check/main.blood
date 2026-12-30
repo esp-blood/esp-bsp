@@ -1,0 +1,89 @@
+namespace watcher_check
+
+priv const USAGE: str = "usage: esp run tests/check host|esp32s3 [--panel-source FILE]\n       esp run tests/check image"
+
+priv struct Options {
+    profile: str
+    panel: str = ""
+}
+
+priv struct Context { esp: str, root: str, sdk: str, work: str }
+
+priv struct Invalid { reason: str }
+
+priv fn require(ok: bool, reason: str) fails { Invalid } {
+    if !ok { fail Invalid { reason: reason.clone() } }
+}
+
+priv fn parse(args: [str]) -> Options fails { Invalid } {
+    require(args.len() == 1 || args.len() == 3, USAGE)?
+    let profile = args[0].clone()
+    require(profile == "host" || profile == "esp32s3" || profile == "image", USAGE)?
+    if args.len() == 1 { return Options { profile } }
+    require(profile != "image" && args[1] == "--panel-source" && args[2] != "", USAGE)?
+    Options { profile, panel: args[2].clone() }
+}
+
+priv fn command(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd
+}
+
+priv fn capture(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => fail Invalid {
+            reason: "${cmd.program} ${std.text.join(cmd.args, " ")} (${output.status})\n${output.stdout}${output.stderr}"
+        },
+        _ => ?,
+    }
+    result.stdout
+}
+
+priv fn run(cmd: std.sys.Command) needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    std.sys.Stdio.write_out(capture(cmd)?)?
+}
+
+priv fn reject(cmd: std.sys.Command, label: str) -> str needs { std.sys.Process } fails { Invalid, std.sys.IoError } {
+    let result = std.sys.Process.run_status(cmd)?
+    require(result.status is .Code { code } && code != 0, "expected rejection of $label, got ${result.status}")?
+    "${result.stdout}${result.stderr}"
+}
+
+priv fn check(options: Options)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let esp = std.sys.Env.var("ESP") ?? ""
+    require(esp != "", "run via esp from the BSP root")?
+    let root = std.sys.Fs.resolve(".")?
+    let panel = if options.panel == "" { "" } else { std.sys.Fs.resolve(options.panel)? }
+    let temp = std.r#test.TempDir.with_prefix("watcher-check")?
+    defer temp.close()?
+    let work = temp.path()
+    let sdk = "$work/sdk"
+    run(command(esp, ["deps", "sdk", sdk.clone()]))?
+    let ctx = Context { esp, root, sdk, work }
+    if options.profile == "host" {
+        host(ctx, panel)?
+    } else if options.profile == "esp32s3" {
+        target(ctx, panel)?
+    } else {
+        image(ctx)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--help" {
+        std.sys.Stdio.write_out("$USAGE\n")?
+        return 0
+    }
+    try {
+        check(parse(args)?)?
+        0
+    } catch {
+        Invalid { reason } => { std.sys.Stdio.eprintln("Watcher check failed: $reason"); 1 },
+        std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("Watcher check failed: $path ($kind)"); 1 },
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("Watcher check failed: expected UTF-8"); 1 },
+    }
+}

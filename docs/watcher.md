@@ -150,12 +150,12 @@ uses separate transactions with at least 200 µs between them. Each
 response must fit a 32-byte FIFO. A contact frame contains a four-byte
 header and up to four six-byte records. Zero weight denotes release.
 The reader checks at most 16 continuation statuses. It exposes one point
-and discards gestures. [Host replay](../tests/boards/sensecap-watcher/touch.c)
+and discards gestures. [Host replay](../tests/boards/sensecap-watcher/touch.blood)
 exercises handoff, malformed packets, timeout and injected failures.
 
 ## Verification boundary
 
-The [host tests](../tests/boards/sensecap-watcher/host.c) use a fake HAL.
+The [host tests](../tests/boards/sensecap-watcher/host.blood) use a fake HAL.
 They exercise error propagation at every setup step, stuck lines, button
 polarity, all 65,536 output and direction byte pairs, mismatched readback,
 interrupted writes, wheel transitions and brightness limits. On a matched
@@ -164,26 +164,37 @@ unchanged power controls, rail stabilization and the LEDC waveform before
 claiming physical support.
 
 See the [panel contract](watcher-panel.md) for SPI3 setup, startup
-records and RGB565 writes. The [integration test](../tests/boards/sensecap-watcher/integration.c)
+records and RGB565 writes. The [integration test](../tests/boards/sensecap-watcher/integration.blood)
 replaces only MMIO and checks the Blood HAL beneath the BSP, including
 a second backlight init while the first channel still owns GPIO8.
 
 ## Board checks
 
-Use the [standalone toolchain](https://github.com/esp-blood/esp-hal/blob/main/docs/standalone.md#prepare-the-tools).
-Run from the esp-bsp root with a sibling `../esp-hal` Git checkout
-containing the [SDK pin](../sdk.rev). If your SDK is elsewhere, export
-`ESP_BLOOD_ROOT` with its absolute path. The checks read the pinned SDK
-through a Git archive. A shallow clone can lack the required commit.
+On Apple Silicon macOS, install the Xcode command line tools and
+[Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#prepare-a-clean-cache).
+Select the [esp-tools revision](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#select-esp-tools)
+named in the [pinned SDK](../sdk.rev)'s `tools.rev`. Run from the esp-bsp
+root with the three repositories side by side.
 
-The host profile uses a C compiler and [Blood 0.0.27](https://github.com/esp-blood/esp-hal/blob/main/docs/build.md#prepare-a-clean-cache).
-The ESP32-S3 profile requires the Xtensa toolchain, esptool 5.7.0 and QEMU.
-Neither profile opens a device port.
+The [test runner](../tests/check/main.blood) uses `esp deps sdk` to
+export the pinned commit from `../esp-hal` into a temporary directory.
+If the SDK is elsewhere, export `ESP_BLOOD_ROOT` with its absolute path.
+A shallow clone can lack the required commit. The checks run offline.
 
 ```bash
-python3 tests/check-watcher-bsp.py host
-python3 tests/check-watcher-bsp.py esp32s3
-python3 tests/check-watcher-image.py
+export PATH="$PWD/../esp-tools/bin:$PATH"
+esp run tools/ci/check
+esp run tests/check host
+```
+
+For the ESP32-S3 probe and [ROM image tests](watcher-flash.md), prepare
+the [standalone toolchain](https://github.com/esp-blood/esp-hal/blob/main/docs/standalone.md#prepare-the-tools).
+The probe uses the target Blood compiler, Espressif LLVM, Xtensa GCC
+and QEMU. Neither check opens a device port.
+
+```bash
+esp run tests/check esp32s3
+esp run tests/check image
 ```
 
 The default package excludes the panel startup records. To include all 408
@@ -191,8 +202,8 @@ records, [prepare the panel source](watcher-panel.md#optional-startup-input-and-
 and repeat both BSP profiles.
 
 ```bash
-python3 tests/check-watcher-bsp.py host --panel-source "$PANEL_SOURCE"
-python3 tests/check-watcher-bsp.py esp32s3 --panel-source "$PANEL_SOURCE"
+esp run tests/check host --panel-source "$PANEL_SOURCE"
+esp run tests/check esp32s3 --panel-source "$PANEL_SOURCE"
 ```
 
 The [QEMU probe](../tests/boards/sensecap-watcher/probe/main.blood) reports

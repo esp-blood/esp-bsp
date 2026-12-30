@@ -1,0 +1,197 @@
+namespace watcher
+
+// Seeed sensecap-watcher.h 8e37f7cc, BSP_GENERAL_I2C_*.
+// NXP UM10204 rev. 7.0 §3.1.16 and table 11 for bus clear and timing.
+priv const RECOVERY_POLLS: i32 = 23
+
+@derive(Copy)
+priv struct BusLines {
+    sda: i32 = 1,
+    scl: i32 = 1,
+    release_at: i32 = 0,
+    held_clock: i32 = -1,
+    stretching: i32 = 0,
+    pulses: i32 = 0,
+    stops: i32 = 0,
+    claims: i32 = 0,
+    writes: i32 = 0,
+    routed: i32 = 0,
+    fail_at: i32 = 0,
+    captures: i32 = 0,
+    freeze: bool = false,
+    time: u32 = 0xfffffffcu32,
+    edge: u32 = 0xfffffffcu32,
+    idle: u32 = 0,
+}
+
+priv fn run_recovery(bus: std.cell.Cell<BusLines>, polls: i32, expected: i32) -> BusLines {
+    provide { RecoveryPins(bus), RecoveryTimer(bus) } {
+        assert bus_recover(polls) == expected
+    }
+    let line = bus.get()
+    assert line.scl == 1 && line.sda == 1
+    assert line.routed == (if expected == 0 { 3 } else { 0 })
+    line
+}
+
+priv fn check_recovery(initial: BusLines, expected: i32) -> BusLines {
+    run_recovery(std.cell.Cell.new(initial), RECOVERY_POLLS, expected)
+}
+
+test "I2C0 recovery rejects bad budgets and leaves idle lines untouched" {
+    for invalid in [0i32, 65536] {
+        let line = run_recovery(std.cell.Cell.new(BusLines {}), invalid, -1)
+        assert line.claims == 0 && line.captures == 0
+    }
+    let idle = check_recovery(BusLines {}, 0)
+    assert idle.writes == 0 && idle.stops == 0
+}
+
+test "I2C0 recovery waits for clock stretching and issues one STOP after one through nine pulses" {
+    for release_at in 1i32..=9 {
+        let line = check_recovery(BusLines { release_at, stretching: 2 }, 0)
+        assert line.pulses == release_at && line.stops == 1 && line.stretching == 0
+    }
+}
+
+test "I2C0 recovery never sends STOP with stuck data or a held clock" {
+    let stuck = check_recovery(BusLines { release_at: 10 }, -8)
+    assert stuck.pulses == 9 && stuck.stops == 0
+    let held = check_recovery(BusLines { release_at: 1, held_clock: 0 }, -8)
+    assert held.writes == 0
+    let interrupted = check_recovery(BusLines { release_at: 5, held_clock: 3 }, -8)
+    assert interrupted.pulses == 3 && interrupted.stops == 0
+}
+
+test "I2C0 recovery bounds frozen timers and releases both lines at every capture failure" {
+    let frozen = check_recovery(BusLines { release_at: 3, freeze: true }, -2)
+    assert frozen.writes == 0 && frozen.captures == RECOVERY_POLLS + 1
+    let normal = check_recovery(BusLines { release_at: 1 }, 0)
+    assert normal.captures > 0
+    for fail_at in 1i32..=normal.captures {
+        let aborted = check_recovery(BusLines { release_at: 1, fail_at }, -4)
+        assert aborted.captures == fail_at
+    }
+}
+
+priv fn BusLines.drive(mut line: BusLines, pin: i32, level: i32) {
+    assert line.claims == 2 && (level == 0 || level == 1)
+    line.writes += 1
+    if pin == 48 {
+        if line.scl == level { return }
+        if !line.freeze && line.fail_at == 0 {
+            assert std.u32.wrapping_sub(line.time, line.edge) >= 6u32
+        }
+        if level == 0 {
+            assert line.held_clock != line.pulses && line.sda == 1
+        } else if line.sda == 1 {
+            line.pulses += 1
+            assert line.pulses <= 9
+        }
+        line.scl = level
+        line.edge = line.time
+        return
+    }
+    assert pin == 47
+    if line.sda == level { return }
+    if level == 1 {
+        assert line.scl == 1
+        if line.fail_at == 0 {
+            assert std.u32.wrapping_sub(line.time, line.edge) >= 6u32
+        }
+        line.idle = line.time
+        line.stops += 1
+    } else {
+        // SDA falling with SCL high would send an unintended START.
+        assert line.scl == 0 && line.pulses == line.release_at && line.pulses > 0
+    }
+    line.sda = level
+}
+
+priv fn route_stage(bus: std.cell.Cell<BusLines>, stage: i32) -> i32 {
+    let line = bus.get()
+    assert line.claims == 4 && line.sda == 1 && line.scl == 1
+    line.routed += 1
+    assert line.routed == stage
+    bus.set(line)
+    0
+}
+
+// Seeed 8e37f7cc BSP_GENERAL_I2C_* and ESP-IDF v6.0.2 clk_tree_defs.h
+// for the Watcher bus handoff and external XTAL.
+priv layer RecoveryPins(bus: std.cell.Cell<BusLines>): BoardHal, Recovery {
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        let line = bus.get()
+        assert initial == 1 && open_drain == 1 && pull == 0
+        assert pin == (if (line.claims & 1) == 0 { 47 } else { 48 })
+        line.claims += 1
+        assert line.claims <= 4
+        if line.claims > 2 {
+            assert line.sda == 1 && line.scl == 1 && line.pulses == line.release_at
+            if line.pulses > 0 {
+                assert line.stops == 1 && std.u32.wrapping_sub(line.time, line.idle) >= 6u32
+            }
+        }
+        bus.set(line)
+        0
+    }
+    fn read(pin: i32) -> i32 {
+        let line = bus.get()
+        assert pin == 47 || pin == 48
+        if pin == 47 {
+            return if line.sda == 1 && line.pulses >= line.release_at { 1 } else { 0 }
+        }
+        if line.scl == 0 || line.held_clock == line.pulses { return 0 }
+        if line.stretching > 0 {
+            line.stretching -= 1
+            bus.set(line)
+            return 0
+        }
+        1
+    }
+    fn write(pin: i32, level: i32) -> i32 {
+        let line = bus.get()
+        line.drive(pin, level)
+        bus.set(line)
+        0
+    }
+    fn enable() -> i32 { route_stage(bus, 1) }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 {
+        assert xtal_hz == 40000000 && bus_hz == 400000
+        route_stage(bus, 2)
+    }
+    fn route(scl: i32, sda: i32) -> i32 {
+        assert scl == 48 && sda == 47
+        route_stage(bus, 3)
+    }
+
+    fn claim_input(pin: i32, pull: i32) -> i32 { assert false; 0 }
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 { assert false; 0 }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 { assert false; 0 }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { assert false; 0 }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { assert false; 0 }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { assert false; 0 }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { assert false; 0 }
+}
+
+priv layer RecoveryTimer(bus: std.cell.Cell<BusLines>): TouchBus {
+    fn capture(polls: i32) -> i32 {
+        assert polls == RECOVERY_POLLS
+        let line = bus.get()
+        if !line.freeze { line.time = std.u32.wrapping_add(line.time, 1u32) }
+        line.captures += 1
+        bus.set(line)
+        if line.captures == line.fail_at { -4 } else { 0 }
+    }
+    fn ticks() -> u32 { bus.get().time }
+
+    fn enable() -> i32 { assert false; 0 }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { assert false; 0 }
+    fn route(scl: i32, sda: i32) -> i32 { assert false; 0 }
+    fn query(address: i32, lo: i32, hi: i32, polls: i32) -> i32 { assert false; 0 }
+    fn begin(address: i32, cmd: i32, count: i32) -> i32 { assert false; 0 }
+    fn push(word: u32, count: i32) -> i32 { assert false; 0 }
+    fn commit(polls: i32) -> i32 { assert false; 0 }
+    fn receive(address: i32, count: i32, polls: i32) -> i32 { assert false; 0 }
+    fn pop() -> i32 { assert false; 0 }
+}

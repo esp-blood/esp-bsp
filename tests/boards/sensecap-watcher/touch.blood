@@ -1,0 +1,283 @@
+namespace watcher
+
+// Seeed SenseCAP-Watcher-Firmware 8e37f7cc, sensecap-watcher.h and
+// bsp_touch_indev_init. The address and wire packets below follow Espressif
+// esp-iot-solution 1f855ac0, components/display/lcd_touch/
+// esp_lcd_touch_spd2010/{include/esp_lcd_touch_spd2010.h,esp_lcd_touch_spd2010.c}.
+priv const DATA_PIN: i32 = 39
+priv const CLOCK_PIN: i32 = 38
+priv const ADDRESS: i32 = 0x53
+priv const POLLS: i32 = 23
+priv const FAULT: i32 = -4
+priv const TIMER_START: u32 = std.u32.MAX - 120u32
+
+// Each packet is one complete write or raw read, in wire byte order.
+@derive(Copy)
+priv struct Packet {
+    write: bool
+    count: i32
+    data: [u8; 32] = [0u8; 32]
+}
+
+priv fn packet(write: bool, bytes: [u8]) -> Packet {
+    let p = Packet { write, count: bytes.len.to_i32() }
+    for i in 0..bytes.len { p.data[i] = bytes[i] }
+    p
+}
+
+priv fn tx(bytes: [u8]) -> Packet { packet(true, bytes) }
+priv fn rx(bytes: [u8]) -> Packet { packet(false, bytes) }
+
+@derive(Copy)
+priv struct TouchState {
+    probing: bool = false
+    low: i32 = 0
+    init: i32 = 0
+    pos: u64 = 0
+    // Positive while staging a write, negative for bytes left in the RX FIFO.
+    index: i32 = 0
+    calls: i32 = 0
+    fault: i32 = 0
+    time: u32 = TIMER_START
+    last: u32 = 0
+}
+
+priv fn result(bus: std.cell.Cell<TouchState>, state: TouchState, value: i32) -> i32 {
+    let s = state
+    s.calls = s.calls + 1
+    assert s.calls < 3000 && (s.fault == 0 || s.calls <= s.fault)
+    bus.set(s)
+    if s.calls == s.fault { FAULT } else { value }
+}
+
+priv fn unexpected_pad() -> i32 {
+    assert false
+    return -1
+}
+
+priv layer TouchPads(bus: std.cell.Cell<TouchState>): BoardHal {
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        let s = bus.get()
+        assert s.probing && s.init < 2
+        let expected = if s.init == 0 { DATA_PIN } else { CLOCK_PIN }
+        assert pin == expected && initial == 1 && open_drain == 1 && pull == 1
+        s.init = s.init + 1
+        result(bus, s, 0)
+    }
+    fn read(pin: i32) -> i32 {
+        let s = bus.get()
+        assert s.init == 2 || s.init == 3
+        let expected = if s.init == 2 { DATA_PIN } else { CLOCK_PIN }
+        assert pin == expected
+        s.init = s.init + 1
+        result(bus, s, if pin == s.low { 0 } else { 1 })
+    }
+    fn claim_input(pin: i32, pull: i32) -> i32 { unexpected_pad() }
+    fn enable() -> i32 { unexpected_pad() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { unexpected_pad() }
+    fn route(scl: i32, sda: i32) -> i32 { unexpected_pad() }
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 { unexpected_pad() }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 { unexpected_pad() }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { unexpected_pad() }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { unexpected_pad() }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { unexpected_pad() }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { unexpected_pad() }
+}
+
+// CodeCraft e9305c77 esp_lcd_touch_spd2010.c waits 200 us after each STOP.
+// Start just below timer rollover to exercise the wrapping interval.
+priv fn transfer(mut s: TouchState, script: [Packet], write: bool, count: i32) {
+    if s.probing { assert s.init == 7 } else { assert s.init == 0 }
+    assert s.index == 0 && s.pos < script.len
+    assert script[s.pos].write == write && script[s.pos].count == count
+    assert s.time.wrapping_sub(s.last) >= 200u32
+    s.last = s.time
+    s.pos = s.pos + 1
+}
+
+priv layer TouchPort(bus: std.cell.Cell<TouchState>, script: [Packet]): TouchBus {
+    fn enable() -> i32 {
+        let s = bus.get()
+        assert s.init == 4 && s.low == 0
+        s.init = 5
+        result(bus, s, 0)
+    }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 {
+        let s = bus.get()
+        assert s.init == 5 && xtal_hz == 40000000 && bus_hz == 400000
+        s.init = 6
+        result(bus, s, 0)
+    }
+    fn route(scl: i32, sda: i32) -> i32 {
+        let s = bus.get()
+        assert s.init == 6 && scl == CLOCK_PIN && sda == DATA_PIN
+        s.init = 7
+        result(bus, s, 0)
+    }
+    fn capture(polls: i32) -> i32 {
+        assert polls == POLLS
+        let s = bus.get()
+        s.time = s.time.wrapping_add(100u32)
+        result(bus, s, 0)
+    }
+    fn ticks() -> u32 {
+        let s = bus.get()
+        assert s.fault == 0 || s.calls < s.fault
+        s.time
+    }
+    fn query(address: i32, lo: i32, hi: i32, polls: i32) -> i32 {
+        assert address == ADDRESS && polls == POLLS
+        let s = bus.get()
+        transfer(mut s, script, true, 2)
+        let p = script[s.pos - 1]
+        assert p.data[0].to_i32() == lo && p.data[1].to_i32() == hi
+        result(bus, s, 0)
+    }
+    fn begin(address: i32, cmd: i32, count: i32) -> i32 {
+        let s = bus.get()
+        assert address == ADDRESS && count == 3 && s.index == 0 && s.pos < script.len
+        let p = script[s.pos]
+        assert p.write && p.count == 4 && p.data[0].to_i32() == cmd
+        s.index = 1
+        result(bus, s, 0)
+    }
+    fn push(word: u32, count: i32) -> i32 {
+        let s = bus.get()
+        assert s.index == 1 && count == 3
+        for i in 0..count {
+            let byte = (word >> (8u32 * i.to_u32())).to_u8()
+            assert byte == script[s.pos].data[s.index.to_u64()]
+            s.index = s.index + 1
+        }
+        result(bus, s, 0)
+    }
+    fn commit(polls: i32) -> i32 {
+        let s = bus.get()
+        assert s.index == 4 && polls == POLLS
+        s.index = 0
+        transfer(mut s, script, true, 4)
+        result(bus, s, 0)
+    }
+    fn receive(address: i32, count: i32, polls: i32) -> i32 {
+        assert address == ADDRESS && count > 0 && count <= 32 && polls == POLLS
+        let s = bus.get()
+        transfer(mut s, script, false, count)
+        s.index = -count
+        result(bus, s, 0)
+    }
+    fn pop() -> i32 {
+        let s = bus.get()
+        assert s.index < 0
+        let p = script[s.pos - 1]
+        let byte = p.data[(p.count + s.index).to_u64()]
+        s.index = s.index + 1
+        result(bus, s, byte.to_i32())
+    }
+}
+
+priv fn replay(bus: std.cell.Cell<TouchState>, probing: bool, script: [Packet], expected: i32) {
+    provide { TouchPads(bus), TouchPort(bus, script) } {
+        bus.set(TouchState { probing })
+        let rc = if probing { touch_init(POLLS) } else { touch_read(POLLS) }
+        let s = bus.get()
+        assert rc == expected && s.pos == script.len
+        if expected >= 0 {
+            assert s.index == 0 && s.time.wrapping_sub(s.last) >= 200u32
+            // Inject one failure at each fallible HAL boundary in the success path.
+            for fault in 1..=s.calls {
+                bus.set(TouchState { probing, fault })
+                let failed = if probing { touch_init(POLLS) } else { touch_read(POLLS) }
+                assert failed == FAULT && bus.get().calls == fault
+            }
+        }
+    }
+}
+
+priv fn report(expected: i32, script: [Packet]) {
+    replay(std.cell.Cell.new(TouchState {}), false, script, expected)
+}
+
+priv fn invalid_touch(bus: std.cell.Cell<TouchState>) {
+    provide { TouchPads(bus), TouchPort(bus, []) } {
+        assert touch_init(0) == -1 && touch_init(65536) == -1
+        assert touch_read(0) == -1 && touch_read(65536) == -1
+        assert bus.get().calls == 0
+        for low in [CLOCK_PIN, DATA_PIN] {
+            bus.set(TouchState { probing: true, low })
+            assert touch_init(POLLS) == -8
+            assert bus.get().init == 4 && bus.get().calls == 4
+        }
+    }
+}
+
+test "Watcher touch validates polls, checks I2C1 lines and probes all 18 firmware bytes" {
+    invalid_touch(std.cell.Cell.new(TouchState {}))
+    replay(std.cell.Cell.new(TouchState {}), true, [tx([0x26, 0]), rx([0u8; 18])], 0)
+}
+
+test "SPD2010 touch replays BIOS, CPU handoff, idle, auxiliary and gesture reports" {
+    let status = tx([0x20, 0])
+    let clear = tx([2, 0, 1, 0])
+    report(0, [status, rx([0, 0x40, 0, 0]), clear, tx([4, 0, 1, 0])])
+    report(0, [status, rx([0, 0x20, 0, 0]), tx([0x50, 0, 0, 0]), tx([0x46, 0, 0, 0]), clear])
+    report(0, [status, rx([0, 8, 0, 0]), clear])
+    report(0, [status, rx([8, 8, 4, 0]), clear])
+    report(0, [
+        status, rx([2, 8, 7, 0]), tx([0, 3]), rx([0, 0, 0, 0, 0xf6, 0, 3]),
+        tx([0xfc, 2]), rx([0, 0, 0, 0, 0, 0x82, 0, 0]), clear,
+    ])
+}
+
+test "SPD2010 touch selects the first active point and decodes each high coordinate nibble" {
+    // Four header bytes and six per contact. The last case drains a full continuation FIFO.
+    let status = tx([0x20, 0])
+    let frame = tx([0, 3])
+    let detail = tx([0xfc, 2])
+    let done = rx([0, 0, 0, 0, 0, 0x82, 0, 0])
+    let clear = tx([2, 0, 1, 0])
+    report(1, [
+        status, rx([1, 8, 10, 0]), frame, rx([1, 2, 3, 4, 0, 0, 0, 0, 1, 0]), detail, done, clear,
+    ])
+    report(0, [
+        status, rx([1, 8, 10, 0]), frame, rx([0, 0, 0, 0, 0, 1, 1, 0, 0, 3]), detail, done, clear,
+    ])
+    report(1 + 411 + 512 * 7, [
+        status, rx([1, 8, 16, 0]), frame, rx([0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 10, 155, 7, 0x10, 255, 0]),
+        detail, done, clear,
+    ])
+    report(1 + 6 + 512 * 411, [
+        status, rx([1, 8, 16, 0]), frame, rx([0, 0, 0, 0, 3, 6, 155, 1, 50, 0, 4, 7, 9, 0, 60, 0]),
+        detail, rx([0, 0, 32, 0, 0, 0, 0, 0]), frame, rx([0u8; 32]), detail, done, clear,
+    ])
+}
+
+test "SPD2010 touch rejects malformed lengths, contact IDs, out-of-bounds points and continuations" {
+    // CodeCraft e9305c77 esp_lcd_touch_spd2010.c tp_read_data. The Watcher
+    // implementation caps frame and continuation reads at a single FIFO.
+    let status = tx([0x20, 0])
+    let frame = tx([0, 3])
+    let detail = tx([0xfc, 2])
+    let single = rx([1, 8, 10, 0])
+    report(-8, [status, rx([1, 8, 4, 0])])
+    report(-8, [status, rx([1, 8, 33, 0])])
+    report(-8, [status, rx([1, 8, 10, 1])])
+    report(-8, [status, rx([1, 8, 9, 0]), frame, rx([0u8; 9])])
+    report(-8, [status, single, frame, rx([0, 0, 0, 0, 11, 1, 1, 0, 1, 0])])
+    report(-8, [status, single, frame, rx([0, 0, 0, 0, 0, 156, 0, 0x10, 1, 0])])
+    report(-8, [status, single, frame, rx([0, 0, 0, 0, 0, 0, 156, 1, 1, 0])])
+    report(-8, [status, single, frame, rx([0u8; 10]), detail, rx([0, 0, 33, 0, 0, 0, 0, 0])])
+    report(-8, [status, single, frame, rx([0u8; 10]), detail, rx([0, 0, 1, 0, 0, 1, 0, 0])])
+}
+
+test "SPD2010 touch times out after exactly 16 continuation packets" {
+    let frame = tx([0, 3])
+    let stuck = Vec.new<Packet>()
+    for p in [tx([0x20, 0]), rx([1, 8, 10, 0]), frame, rx([0u8; 10])] { stuck.push(p) }
+    for _ in 0..16 {
+        stuck.push(tx([0xfc, 2]))
+        stuck.push(rx([0, 0, 1, 0, 0, 0, 0, 0]))
+        stuck.push(frame)
+        stuck.push(rx([0]))
+    }
+    report(-2, stuck.view_of())
+}

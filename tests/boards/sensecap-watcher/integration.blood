@@ -1,0 +1,405 @@
+namespace watcher
+
+// Link the staged BSP to the real HAL package. Only the MMIO boundary is simulated.
+priv layer WatcherHal: BoardHal needs { esp32s3_hal.Mmio } {
+    fn claim_input(pin: i32, pull: i32) -> i32 { esp32s3_hal.gpio_claim_input(pin, pull) }
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        esp32s3_hal.gpio_claim_output(pin, initial, open_drain, pull)
+    }
+    fn read(pin: i32) -> i32 { esp32s3_hal.read(pin) }
+    fn enable() -> i32 { esp32s3_hal.i2c0_enable() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { esp32s3_hal.i2c0_init(xtal_hz, bus_hz) }
+    fn route(scl: i32, sda: i32) -> i32 { esp32s3_hal.i2c0_route(scl, sda) }
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 {
+        esp32s3_hal.i2c0_read_reg(address, reg, polls)
+    }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 {
+        esp32s3_hal.i2c0_write_reg(address, reg, value, polls)
+    }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 {
+        esp32s3_hal.pwm_channel_start(ch, timer, hz, duty)
+    }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { esp32s3_hal.pwm_channel_stop(ch, timer) }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 {
+        esp32s3_hal.pwm_channel_route(ch, timer, pin)
+    }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 {
+        esp32s3_hal.pwm_channel_duty(ch, timer, level)
+    }
+}
+
+priv layer WatcherPanel: PanelBus needs { esp32s3_hal.Mmio } {
+    fn init(polls: i32) -> i32 { esp32s3_hal.qspi_init(polls) }
+    fn route(clk: i32, d0: i32, d1: i32, d2: i32, d3: i32, cs: i32) -> i32 {
+        esp32s3_hal.qspi_route(clk, d0, d1, d2, d3, cs)
+    }
+    fn prepare(op: i32, addr: i32, count: i32, quad: i32) -> i32 {
+        esp32s3_hal.qspi_prepare(op, addr, count, quad)
+    }
+    fn stage(index: i32, word: u32) -> i32 { esp32s3_hal.qspi_stage(index, word) }
+    fn send(polls: i32) -> i32 { esp32s3_hal.qspi_send(polls) }
+    fn repeat16(op: i32, addr: i32, word: i32, count: i32, polls: i32) -> i32 {
+        esp32s3_hal.qspi_repeat16(op, addr, word, count, polls)
+    }
+}
+
+// Independent register offsets from ESP-IDF v6.0.2 components/soc/esp32s3/
+// register/soc/{reg_base,system_reg,gpio_reg,io_mux_reg,i2c_reg,ledc_reg,spi_reg}.h.
+priv const GPIO: u32 = 0x60004000
+priv const MUX: u32 = 0x60009004
+priv const I2C: u32 = 0x60013000
+priv const LEDC: u32 = 0x60019000
+priv const SPI: u32 = 0x60025000
+priv const CLOCK: u32 = 0x600c0018
+priv const RESET: u32 = 0x600c0020
+priv const INPUT: u32 = GPIO + 0x40u32
+priv const CTR: u32 = I2C + 4u32
+priv const STATUS: u32 = I2C + 8u32
+priv const FIFO: u32 = I2C + 0x18u32
+priv const DATA: u32 = I2C + 0x1cu32
+priv const RAW: u32 = I2C + 0x20u32
+priv const CLEAR: u32 = I2C + 0x24u32
+priv const CMD: u32 = I2C + 0x58u32
+priv const DUTY: u32 = LEDC + 0x1cu32
+priv const EVENTS: u32 = LEDC + 0xc0u32
+priv const COMPLETE: u32 = 0x80
+priv const NACK: u32 = 0x400
+priv const ADDRESS: u32 = SPI + 4u32
+priv const USER: u32 = SPI + 0x10u32
+priv const USER2: u32 = SPI + 0x18u32
+priv const LENGTH: u32 = SPI + 0x1cu32
+priv const MISC: u32 = SPI + 0x20u32
+priv const SPI_CLEAR: u32 = SPI + 0x38u32
+priv const SPI_RAW: u32 = SPI + 0x3cu32
+priv const W0: u32 = SPI + 0x98u32
+priv const KEEP: u32 = 1u32 << 30u32
+priv const DONE: u32 = 1u32 << 12u32
+
+// Seeed-Studio/SenseCAP-Watcher-Firmware 8e37f7cc, components/sensecap-watcher/
+// include/sensecap-watcher.h and sensecap-watcher.c. I2C0 SDA47/SCL48,
+// encoder A41/B42, button P0.3 on PCA9535 at 0x21, backlight GPIO8.
+priv const SDA_BIT: u32 = 1u32 << 15u32
+priv const SCL_BIT: u32 = 1u32 << 16u32
+priv const A_BIT: u32 = 1u32 << 9u32
+priv const B_BIT: u32 = 1u32 << 10u32
+priv const RELEASED: u32 = SDA_BIT | SCL_BIT
+
+// Pack just these register windows into a single array. Reject any access
+// outside them, including unaligned addresses and gaps between blocks.
+priv const GPIO_SLOT: u32 = 2
+priv const MUX_SLOT: u32 = GPIO_SLOT + 0x620u32 / 4u32
+priv const I2C_SLOT: u32 = MUX_SLOT + 49u32
+priv const LEDC_SLOT: u32 = I2C_SLOT + 0x78u32 / 4u32
+priv const SPI_SLOT: u32 = LEDC_SLOT + 0xd4u32 / 4u32
+
+priv fn slot(addr: u32) -> u32 {
+    assert (addr & 3u32) == 0
+    if addr == CLOCK { return 0 }
+    if addr == RESET { return 1 }
+    if addr >= GPIO && addr < GPIO + 0x620u32 { return GPIO_SLOT + (addr - GPIO) / 4u32 }
+    if addr >= MUX && addr < MUX + 49u32 * 4u32 { return MUX_SLOT + (addr - MUX) / 4u32 }
+    if addr >= I2C && addr < I2C + 0x78u32 { return I2C_SLOT + (addr - I2C) / 4u32 }
+    if addr >= LEDC && addr < LEDC + 0xd4u32 { return LEDC_SLOT + (addr - LEDC) / 4u32 }
+    assert addr >= SPI && addr < SPI + 0xecu32
+    SPI_SLOT + (addr - SPI) / 4u32
+}
+
+@derive(Copy)
+priv struct Registers {
+    words: [u32; 585] = [0u32; 585],
+    tx: [u32; 3] = [0u32; 3],
+    expander: [u32; 8] = [0u32; 8],
+    response: u32 = COMPLETE,
+    queued: u32 = 0,
+    starts: u32 = 0,
+    polls: i32 = 0,
+    toggle_a: bool = false,
+    block_clock: bool = false,
+    transfers: i32 = 0,
+    remaining: u32 = 0,
+    fail_at: i32 = 0,
+    failure: u32 = 0,
+    expected_cols: u32 = 0,
+    expected_rows: u32 = 0,
+}
+
+priv fn Registers.reg(hw: Registers, addr: u32) -> u32 { hw.words[slot(addr)] }
+
+// ESP32-S3 TRM v1.8 §§27.4.9–10. Accept only register selection followed
+// by repeated START, one byte with NACK and STOP. Reject all data writes.
+priv fn Registers.start_transfer(mut hw: Registers) {
+    let read_one = [0x3000u32, 0x902u32, 0x3000u32, 0x901u32, 0x1c01u32, 0x1000u32]
+    assert hw.queued == 3 && hw.tx[0] == 0x42 && hw.tx[2] == 0x43
+    let reg = hw.tx[1]
+    // One bad direction, three complete button reads, then NACK and timeout.
+    let expected: [u32; 12] = [6, 6, 4, 0, 6, 4, 0, 6, 4, 0, 6, 6]
+    assert hw.starts < 12 && reg == expected[hw.starts]
+    for i in 0u32..6u32 {
+        let index = slot(CMD + 4u32 * i)
+        assert hw.words[index] == read_one[i]
+        if hw.response == COMPLETE { hw.words[index] |= 1u32 << 31u32 }
+    }
+    hw.starts += 1
+    hw.polls = 0
+    hw.words[slot(RAW)] |= hw.response
+    hw.words[slot(STATUS)] = if hw.response == COMPLETE { 1u32 << 8u32 } else { 0u32 }
+    hw.words[slot(DATA)] = hw.expander[reg]
+}
+
+// Decode each SPD2010 transfer from the SPI3 register stream. ESP32-S3 TRM
+// v1.8 §§30.5.5.1, 30.5.8.2. The CPU transmit buffer wraps every 64 bytes.
+priv fn Registers.panel_transfer(mut hw: Registers) {
+    hw.transfers += 1
+    let n = hw.transfers
+    assert (hw.reg(SPI_RAW) & DONE) == 0
+    assert hw.reg(USER2) == (if n < 3 { 0x78000002u32 } else { 0x78000032u32 })
+    let addr = if n == 1 { 0x2a0000u32 } else if n == 2 { 0x2b0000u32 } else { 0x2c0000u32 }
+    assert hw.reg(ADDRESS) == addr
+    let header = if n <= 3 { 3u32 << 30u32 } else { 0u32 }
+    let quad = if n < 3 { 0u32 } else { 1u32 << 13u32 }
+    assert hw.reg(USER) == (header | (1u32 << 27u32) | (3u32 << 6u32) | quad)
+    if n < 3 {
+        assert hw.reg(LENGTH) == 31
+        assert hw.reg(W0) == (if n == 1 { hw.expected_cols } else { hw.expected_rows })
+    } else {
+        let pixels = if hw.remaining > 16384 { 16384u32 } else { hw.remaining }
+        assert pixels > 0 && hw.reg(LENGTH) == pixels * 16u32 - 1u32
+        for i in 0u32..pixels {
+            let pair = hw.reg(W0 + 4u32 * ((i / 2u32) % 16u32))
+            assert ((pair >> (16u32 * (i & 1u32))) & 0xffffu32) == 0x1ff8 // f8 1f on wire
+        }
+        hw.remaining -= pixels
+    }
+    let hold = if n >= 3 && hw.remaining != 0 { KEEP } else { 0u32 }
+    assert hw.reg(MISC) == (0x20000006u32 | hold)
+    hw.words[slot(SPI_RAW)] |= if n == hw.fail_at { hw.failure } else { DONE }
+}
+
+priv fn Registers.store(mut hw: Registers, addr: u32, value: u32) {
+    let clear = value ^ 0xffffffffu32
+    if addr == SPI_CLEAR {
+        hw.words[slot(SPI_RAW)] &= clear
+    } else if addr == SPI {
+        if value == (1u32 << 24u32) { hw.panel_transfer() }
+        else { assert value == (1u32 << 23u32) }
+    } else if addr == CLOCK {
+        if !hw.block_clock { hw.words[slot(CLOCK)] = value }
+    } else if addr == GPIO + 0x14u32 {
+        hw.words[slot(GPIO + 0x10u32)] |= value // OUT1_W1TS
+    } else if addr == GPIO + 0x30u32 {
+        // ENABLE1_W1TS must follow preload of the output latch.
+        assert (hw.reg(GPIO + 0x10u32) & value) == value
+        hw.words[slot(GPIO + 0x2cu32)] |= value
+    } else if addr == GPIO + 0x34u32 {
+        hw.words[slot(GPIO + 0x2cu32)] &= clear
+    } else if addr == FIFO {
+        if (value & 0x2000u32) != 0 { hw.queued = 0 }
+        if (value & 0x1000u32) != 0 { hw.words[slot(STATUS)] = 0 }
+        hw.words[slot(FIFO)] = value
+    } else if addr == DATA {
+        assert hw.queued < 3
+        hw.tx[hw.queued] = value
+        hw.queued += 1
+        hw.words[slot(STATUS)] = hw.queued << 18u32
+    } else if addr == CLEAR {
+        hw.words[slot(RAW)] &= clear
+    } else if addr == CTR {
+        hw.words[slot(CTR)] = value & 0xfffff7dfu32
+        if (value & 0x20u32) != 0 { hw.start_transfer() }
+    } else if addr == LEDC + 0xccu32 {
+        hw.words[slot(EVENTS)] &= clear
+    } else {
+        hw.words[slot(addr)] = value
+    }
+}
+
+priv layer WatcherMmio(state: std.cell.Cell<Registers>): esp32s3_hal.Mmio {
+    fn load(address: u32) -> u32 {
+        let hw = state.get()
+        let value = hw.reg(address)
+        if address == INPUT && hw.toggle_a {
+            hw.words[slot(INPUT)] ^= A_BIT
+            hw.toggle_a = false
+        }
+        if address == RAW { hw.polls += 1 }
+        if address == DATA {
+            assert hw.reg(STATUS) == (1u32 << 8u32)
+            hw.words[slot(STATUS)] = 0
+        }
+        state.set(hw)
+        value
+    }
+    fn store(address: u32, value: u32) {
+        let hw = state.get()
+        hw.store(address, value)
+        state.set(hw)
+    }
+}
+
+priv fn inject(state: std.cell.Cell<Registers>, addr: u32, value: u32) {
+    let hw = state.get()
+    hw.words[slot(addr)] = value
+    state.set(hw)
+}
+
+priv fn check_bus(state: std.cell.Cell<Registers>) needs { BoardHal } {
+    inject(state, INPUT, SCL_BIT)
+    assert bus_init() == -8
+    inject(state, INPUT, SDA_BIT)
+    assert bus_init() == -8
+    assert state.get().reg(CLOCK) == 0 && state.get().reg(CTR) == 0
+
+    inject(state, INPUT, RELEASED)
+    state.set(Registers { block_clock: true, ..state.get() })
+    assert bus_init() == -3
+    assert state.get().reg(CTR) == 0 && state.get().reg(GPIO + 0x154u32 + 4u32 * 89u32) == 0
+    state.set(Registers { block_clock: false, ..state.get() })
+    assert bus_init() == 0
+    let hw = state.get()
+    assert hw.reg(CLOCK) == (1u32 << 7u32) && hw.reg(RESET) == 0
+    assert hw.reg(I2C + 0x54u32) == (1u32 << 21u32) && hw.reg(I2C) == 49 && hw.reg(CTR) == 0x13
+    assert hw.reg(GPIO + 0x2cu32) == RELEASED
+    // ESP-IDF v6.0.2 esp32s3/include/soc/gpio_sig_map.h, I2CEXT0 SCL/SDA.
+    for pin in [47u32, 48u32] {
+        let signal = if pin == 47 { 90u32 } else { 89u32 }
+        assert hw.reg(MUX + 4u32 * pin) == 0x1200 && hw.reg(GPIO + 0x74u32 + 4u32 * pin) == 4
+        assert hw.reg(GPIO + 0x154u32 + 4u32 * signal) == (0x80u32 | pin)
+        assert hw.reg(GPIO + 0x554u32 + 4u32 * pin) == signal
+    }
+    assert hw.starts == 0
+}
+
+priv fn expander_byte(state: std.cell.Cell<Registers>, index: u32, value: u32) {
+    let hw = state.get()
+    hw.expander[index] = value
+    state.set(hw)
+}
+
+priv fn check_button(state: std.cell.Cell<Registers>) needs { BoardHal } {
+    // TI PCA9535 SCPS129K §8.3.2.3. Registers 6, 4 and 0 are direction,
+    // polarity inversion and input respectively. P0.3 is active low.
+    assert button(0) == -1
+    inject(state, STATUS, 0x10)
+    assert button(2) == -3
+    assert state.get().starts == 0
+    inject(state, STATUS, 0)
+    expander_byte(state, 6, 0xf7)
+    assert button(2) == -8
+    assert state.get().starts == 1
+    expander_byte(state, 6, 0xff)
+    expander_byte(state, 0, 0xf7)
+    assert button(2) == 1
+    expander_byte(state, 0, 0xff)
+    assert button(2) == 0
+    expander_byte(state, 4, 8)
+    assert button(2) == 1
+    assert state.get().starts == 10
+
+    state.set(Registers { response: NACK, ..state.get() })
+    assert button(2) == -4
+    assert state.get().starts == 11
+    state.set(Registers { response: 0, ..state.get() })
+    assert button(3) == -2
+    assert state.get().starts == 12 && state.get().polls == 3
+}
+
+priv fn check_wheel(state: std.cell.Cell<Registers>) needs { BoardHal } {
+    // CodeCraft e9305c77 Watcher bsp_knob.c, PCNT phase edge actions.
+    assert wheel_init() == 0
+    let hw = state.get()
+    assert hw.reg(MUX + 4u32 * 41u32) == 0x1200 && hw.reg(MUX + 4u32 * 42u32) == 0x1200
+    assert hw.reg(GPIO + 0x2cu32) == RELEASED
+    let previous = wheel_read()
+    assert previous == 0
+    for phase in [A_BIT, A_BIT | B_BIT, B_BIT, 0u32] {
+        inject(state, INPUT, RELEASED | phase)
+        let current = wheel_read()
+        assert wheel_step(previous, current) == 1
+        assert wheel_step(current, previous) == -1
+        previous = current
+    }
+    state.set(Registers { toggle_a: true, ..state.get() })
+    assert wheel_read() == -8
+}
+
+priv fn check_backlight(state: std.cell.Cell<Registers>) needs { BoardHal } {
+    // Seeed 8e37f7cc bsp_lcd_backlight_init. LEDC channel 1, timer 1,
+    // 5 kHz, 10 bits. XTAL divider in units of 1/256. GPIO signal 74
+    // per ESP-IDF v6.0.2 esp32s3/include/soc/gpio_sig_map.h.
+    assert backlight_init() == 0
+    let hw = state.get()
+    assert hw.reg(CLOCK) == ((1u32 << 7u32) | (1u32 << 11u32)) && hw.reg(RESET) == 0
+    assert hw.reg(GPIO + 0x0cu32) == (1u32 << 8u32) && hw.reg(GPIO + 0x24u32) == (1u32 << 8u32)
+    let route = GPIO + 0x554u32 + 4u32 * 8u32
+    assert hw.reg(MUX + 4u32 * 8u32) == 0x1000 && hw.reg(route) == 74
+    assert hw.reg(LEDC + 0xd0u32) == 3
+    assert (hw.reg(LEDC + 0xa8u32) & 0x01ffffffu32) == ((2000u32 << 4u32) | 10u32)
+    assert (hw.reg(LEDC + 0x14u32) & 7u32) == 5 && hw.reg(DUTY) == 0
+    assert backlight_init() == -3
+    assert state.get().reg(route) == 74
+    assert backlight_set(50) == -3
+    assert state.get().reg(DUTY) == 0
+    inject(state, EVENTS, 1u32 << 5u32)
+    assert backlight_set(50) == 0
+    assert state.get().reg(EVENTS) == 0 && state.get().reg(DUTY) == (512u32 << 4u32)
+    inject(state, EVENTS, 1u32 << 5u32)
+    assert backlight_set(120) == 0
+    assert state.get().reg(DUTY) == (1024u32 << 4u32)
+    inject(state, EVENTS, 1u32 << 5u32)
+    assert backlight_set(-1) == 0
+    assert state.get().reg(DUTY) == 0
+}
+
+// A zero-origin window sends two zero bytes then its 16-bit inclusive
+// end coordinate, high byte first. W0 shifts its least significant byte first.
+priv fn endpoint(size: i32) -> u32 {
+    let last = (size - 1).to_u32()
+    ((last & 255u32) << 24u32) | ((last >> 8u32) << 16u32)
+}
+
+priv fn check_rect(state: std.cell.Cell<Registers>) needs { PanelBus } {
+    // espressif/esp_lcd_spd2010 1.0.2 panel_spd2010_draw_bitmap, tx_color.
+    // Three commands per rectangle regardless of the number of USR launches.
+    assert PanelBus.init(2) == 0
+    let sizes: [(i32, i32); 5] = [(1, 1), (11, 3), (128, 128), (145, 113), (412, 412)]
+    for size in sizes {
+        let (w, h) = size
+        state.set(Registers {
+            transfers: 0, remaining: (w * h).to_u32(),
+            expected_cols: endpoint(w), expected_rows: endpoint(h),
+            ..state.get()
+        })
+        assert panel_rect(0, 0, w, h, 0xf81f, 2) == 0
+        assert state.get().remaining == 0 && state.get().transfers == 2 + (w * h + 16383) / 16384
+    }
+    // Alternate FIFO fault plus DONE and timeout at each full-screen data launch.
+    for fail_at in 3i32..=13i32 {
+        let failure = if (fail_at & 1) != 0 { DONE | (1u32 << 18u32) } else { 0u32 }
+        state.set(Registers {
+            transfers: 0, remaining: 412u32 * 412u32, failure, fail_at,
+            expected_cols: endpoint(412), expected_rows: endpoint(412),
+            ..state.get()
+        })
+        let expected: i32 = if failure != 0 { -4 } else { -2 }
+        assert panel_rect(0, 0, 412, 412, 0xf81f, 2) == expected
+        if fail_at < 13 { assert panel_fill(0, 0, 1, 1, 0, 1) == -3 }
+        assert state.get().transfers == fail_at
+        assert PanelBus.init(2) == 0
+    }
+}
+
+priv fn run_integration(state: std.cell.Cell<Registers>) {
+    provide { WatcherMmio(state), WatcherHal, WatcherPanel } {
+        check_bus(state)
+        check_button(state)
+        let before = state.get().starts
+        check_wheel(state)
+        check_backlight(state)
+        check_rect(state)
+        assert state.get().starts == before
+    }
+}
+
+test "Watcher BSP and ESP32-S3 HAL share MMIO across I2C, wheel, backlight and panel" {
+    run_integration(std.cell.Cell.new(Registers {}))
+}

@@ -81,7 +81,7 @@ test without a calibrated sound-level meter.
   fields and identity. Espressif's [ES8311 driver](https://github.com/espressif/esp-adf/blob/2dce88aad2920cf919a9df0486b9e6d300ea6856/components/esp_codec_dev/device/es8311/es8311.c)
   provides the 4.096 MHz and 16 kHz clock coefficients and volume scale.
   No vendor object is linked into the speaker driver.
-- `python3 tests/check-watcher-bsp.py host` runs the
-  [speaker interlock checks](../tests/boards/sensecap-watcher/audio.c).
+- `esp run tests/check host` runs the
+  [speaker interlock checks](../tests/boards/sensecap-watcher/audio.blood).
   They simulate timer wrap, frozen time, mismatched identity, dropped
   writes, faults at each of eight transfers and shutdown failures.

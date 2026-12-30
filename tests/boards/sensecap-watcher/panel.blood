@@ -1,0 +1,219 @@
+namespace watcher
+
+// Seeed SenseCAP-Watcher-Firmware 8e37f7cc, sensecap-watcher.h and
+// sensecap-watcher.c bsp_lcd_pannel_init. Capture SPI3 and GPIO in one trace.
+@derive(Copy, Eq)
+priv enum PanelOp {
+    Claim(i32, i32)
+    Init(i32)
+    Route(i32, i32, i32, i32, i32, i32)
+    Prepare(i32, i32, i32, i32)
+    Stage(i32, u32)
+    Send(i32)
+    Repeat(i32, i32, i32, i32, i32)
+}
+
+@derive(Copy)
+priv struct PanelTrace {
+    calls: [PanelOp; 24] = [PanelOp.Send(0); 24]
+    count: u64 = 0
+    fault: u64 = 0
+}
+
+priv service PanelLog {
+    fn reset(fault: u64)
+    fn record(call: PanelOp) -> i32
+    fn trace() -> PanelTrace
+}
+
+priv layer PanelRecorder: PanelLog {
+    let state: std.cell.Cell<PanelTrace> = std.cell.Cell.new(PanelTrace {})
+    fn reset(fault: u64) { state.set(PanelTrace { fault }) }
+    fn trace() -> PanelTrace { state.get() }
+    fn record(call: PanelOp) -> i32 {
+        let s = state.get()
+        assert s.count < s.calls.len && (s.fault == 0 || s.count < s.fault)
+        s.calls[s.count] = call
+        s.count = s.count + 1
+        state.set(s)
+        if s.count == s.fault { -7 } else { 0 }
+    }
+}
+
+priv fn unexpected_panel_pad() -> i32 {
+    assert false
+    return -1
+}
+
+priv layer PanelPads: BoardHal needs { PanelLog } {
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        assert open_drain == 0 && pull == 0
+        PanelLog.record(.Claim(pin, initial))
+    }
+    fn claim_input(pin: i32, pull: i32) -> i32 { unexpected_panel_pad() }
+    fn read(pin: i32) -> i32 { unexpected_panel_pad() }
+    fn enable() -> i32 { unexpected_panel_pad() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { unexpected_panel_pad() }
+    fn route(scl: i32, sda: i32) -> i32 { unexpected_panel_pad() }
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 { unexpected_panel_pad() }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 { unexpected_panel_pad() }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { unexpected_panel_pad() }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { unexpected_panel_pad() }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { unexpected_panel_pad() }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { unexpected_panel_pad() }
+}
+
+priv layer PanelSpi: PanelBus needs { PanelLog } {
+    fn init(polls: i32) -> i32 { PanelLog.record(.Init(polls)) }
+    fn route(clk: i32, d0: i32, d1: i32, d2: i32, d3: i32, cs: i32) -> i32 {
+        PanelLog.record(.Route(clk, d0, d1, d2, d3, cs))
+    }
+    fn prepare(op: i32, addr: i32, count: i32, quad: i32) -> i32 {
+        PanelLog.record(.Prepare(op, addr, count, quad))
+    }
+    fn stage(index: i32, word: u32) -> i32 { PanelLog.record(.Stage(index, word)) }
+    fn send(polls: i32) -> i32 { PanelLog.record(.Send(polls)) }
+    fn repeat16(op: i32, addr: i32, word: i32, count: i32, polls: i32) -> i32 {
+        PanelLog.record(.Repeat(op, addr, word, count, polls))
+    }
+}
+
+priv fn check_panel(script: [PanelOp], rc: i32) needs { PanelLog } {
+    let s = PanelLog.trace()
+    if s.fault == 0 {
+        assert rc == 0 && s.count == script.len
+    } else {
+        assert rc == -7 && s.count == s.fault
+    }
+    for i in 0..s.count { assert s.calls[i] == script[i] }
+}
+
+test "Watcher panel rejects invalid inputs and skips invisible rectangles without bus traffic" {
+    provide { PanelRecorder, PanelPads, PanelSpi } {
+        assert panel_attach(0) == -1
+        assert panel_attach(65536) == -1
+        assert panel_fill(0, 0, 8, 5, 0, 1) == -1
+        assert panel_fill(0, 0, 0, 1, 0, 1) == -1
+        assert panel_fill(0, 0, 1, -1, 0, 1) == -1
+        assert panel_fill(0, 0, 1, 1, -1, 1) == -1
+        assert panel_fill(0, 0, 1, 1, 65536, 1) == -1
+        assert panel_fill(0, 0, 1, 1, 0, 0) == -1
+        assert panel_fill(410, 411, 2, 2, 0, 1) == -1
+        assert panel_fill(std.i32.MAX, 0, 2, 1, 0, 1) == -1
+        assert panel_fill(-1, 0, std.i32.MAX, std.i32.MAX, 0, 1) == -1
+        assert panel_span(0, -1, 1, 0, 0, 1) == -1
+        assert panel_span(0, 0, 5, 0, 0, 1) == -1
+        assert panel_span(0, 0, 0, 0, 0, 1) == -1
+        assert panel_span(409, 0, 4, 0, 0, 1) == -1
+        assert panel_span(0, 0, 1, 0, 0, 65536) == -1
+        assert panel_rect(0, 0, 1, 1, -1, 1) == -1
+        assert panel_rect(0, 0, 1, 1, 65536, 1) == -1
+        assert panel_rect(0, 0, 1, 1, 0, 65536) == -1
+        assert panel_rect(0, 0, 1, 1, 0, 0) == -1
+        assert panel_rect(0, 0, 0, 1, 0, 1) == -1
+        assert panel_rect(0, 0, 1, std.i32.MIN, 0, 1) == -1
+        assert panel_rect(std.i32.MIN, 0, std.i32.MAX, 1, 0, 1) == 0
+        assert panel_rect(0, std.i32.MAX, 1, std.i32.MAX, 0, 1) == 0
+        assert panel_rect(-1, -2, 8, 2, 0, 1) == 0
+        assert panel_rect(412, 0, 1, 1, 0, 1) == 0
+        assert PanelLog.trace().count == 0
+    }
+}
+
+test "Watcher panel claims SPI3 pads in order and stops at each failed operation" {
+    let script = [
+        PanelOp.Claim(45, 1), PanelOp.Claim(7, 1), PanelOp.Claim(9, 0),
+        PanelOp.Claim(1, 0), PanelOp.Claim(14, 0), PanelOp.Claim(13, 0),
+        PanelOp.Init(65535), PanelOp.Route(7, 9, 1, 14, 13, 45),
+    ]
+    provide { PanelRecorder, PanelPads, PanelSpi } {
+        for fault in 0..=script.len {
+            PanelLog.reset(fault)
+            check_panel(script, panel_attach(65535))
+        }
+    }
+}
+
+// espressif/esp_lcd_spd2010 1.0.2, esp_lcd_spd2010.c lines 147–164 and
+// 672–699. Form the expected wire bytes independently of panel_swap.
+priv fn command(mut ops: Vec<PanelOp>, cmd: i32, bytes: [u8], quad: i32, polls: i32) {
+    let op: i32 = if quad == 1 { 0x32 } else { 0x02 }
+    ops.push(.Prepare(op, cmd << 8, bytes.len.to_i32(), quad))
+    for i in 0..((bytes.len + 3) / 4) {
+        let word = 0u32
+        for j in 0u64..4u64 {
+            let index = i * 4 + j
+            if index < bytes.len {
+                word = word | (bytes[index].to_u32() << (j.to_u32() * 8u32))
+            }
+        }
+        ops.push(.Stage(i.to_i32(), word))
+    }
+    ops.push(.Send(polls))
+}
+
+priv fn window(x: i32, y: i32, width: i32, height: i32, polls: i32) -> Vec<PanelOp> {
+    let right = x + width - 1
+    let bottom = y + height - 1
+    let columns = [(x >> 8).to_u8(), (x & 255).to_u8(), (right >> 8).to_u8(), (right & 255).to_u8()]
+    let rows = [(y >> 8).to_u8(), (y & 255).to_u8(), (bottom >> 8).to_u8(), (bottom & 255).to_u8()]
+    let script = Vec.new<PanelOp>()
+    command(mut script, 0x2a, columns, 0, polls)
+    command(mut script, 0x2b, rows, 0, polls)
+    script
+}
+
+test "SPD2010 fills 1 to 32 pixels at the lower edge and handles a full FIFO across 255" {
+    let colors = [0u8; 64]
+    for i in 0u64..32u64 {
+        colors[2 * i] = 0xf8
+        colors[2 * i + 1] = 0x1f
+    }
+    provide { PanelRecorder, PanelSpi } {
+        for n in 1i32..=32i32 {
+            let script = window(412 - n, 411, n, 1, 1)
+            command(mut script, 0x2c, colors[0..(n * 2).to_u64()], 1, 1)
+            PanelLog.reset(0)
+            check_panel(script.view_of(), panel_fill(412 - n, 411, n, 1, 0xf81f, 1))
+        }
+        let full = window(252, 254, 8, 4, 9)
+        command(mut full, 0x2c, colors, 1, 9)
+        for fault in 0..=full.len() {
+            PanelLog.reset(fault)
+            check_panel(full.view_of(), panel_fill(252, 254, 8, 4, 0xf81f, 9))
+        }
+    }
+}
+
+test "SPD2010 clips rectangles safely before repeating RGB565 pixels" {
+    let clipped = window(0, 0, 11, 3, 9)
+    clipped.push(.Repeat(0x32, 0x2c00, 0x1ff8, 33, 9))
+    let edge = window(410, 411, 2, 1, 1)
+    edge.push(.Repeat(0x32, 0x2c00, 0xffff, 2, 1))
+    let screen = window(0, 0, 412, 412, 65535)
+    screen.push(.Repeat(0x32, 0x2c00, 0, 169744, 65535))
+    provide { PanelRecorder, PanelSpi } {
+        for fault in 0..=clipped.len() {
+            PanelLog.reset(fault)
+            check_panel(clipped.view_of(), panel_rect(-3, -2, 14, 5, 0xf81f, 9))
+        }
+        PanelLog.reset(0)
+        check_panel(edge.view_of(), panel_rect(410, 411, std.i32.MAX, std.i32.MAX, 65535, 1))
+        PanelLog.reset(0)
+        check_panel(screen.view_of(), panel_rect(-1, -2, std.i32.MAX, std.i32.MAX, 0, 65535))
+    }
+}
+
+test "SPD2010 spans send RGBW in wire order and propagate every HAL fault" {
+    let rgbw: [u8; 8] = [0xf8, 0, 0x07, 0xe0, 0, 0x1f, 0xff, 0xff]
+    provide { PanelRecorder, PanelSpi } {
+        for count in 1i32..=4i32 {
+            let script = window(0, 0, count, 1, 5)
+            command(mut script, 0x2c, rgbw[0..(count * 2).to_u64()], 1, 5)
+            for fault in 0..=script.len() {
+                PanelLog.reset(fault)
+                check_panel(script.view_of(), panel_span(0, 0, count, 0x07e0f800, 0xffff001f, 5))
+            }
+        }
+    }
+}

@@ -1,0 +1,70 @@
+namespace watcher_check
+
+// A C linker accepts the same symbol even when the signedness has changed.
+priv fn drift(header: str) -> str fails { Invalid } {
+    let needle = "esp32s3_gpio_read(int32_t"
+    require(std.text.contains(header, needle), "expected esp32s3_gpio_read in HAL header")?
+    std.text.replace(header, needle, "esp32s3_gpio_read(uint32_t")
+}
+
+priv fn check_imports(ctx: Context, source: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let Context { esp, sdk, work, .. } = ctx
+    let build = "$sdk/tools/build-library.sh"
+    run(command(build, ["host", "esp32s3_hal", "$sdk/esp-hal/esp32s3", "$work/hal"]))?
+    let header = "$work/hal/esp32s3_hal.h"
+    let wrong = "$work/wrong.h"
+    std.sys.write_text(wrong, drift(std.sys.Fs.read_text(header)?)?)?
+    let error = reject(command(esp, ["abi", "imports", source.clone(), wrong]), "changed GPIO parameter")?
+    require(std.text.contains(error, "esp32s3_gpio_read"), "unexpected signature rejection: $error")?
+    let _ = capture(command(esp, ["abi", "imports", source.clone(), header]))?
+    run(command(build, ["host", "watcher", source.clone(), "$work/watcher"]))?
+}
+
+priv fn stage_panel(ctx: Context, panel: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError } {
+    let Context { esp, root, work, .. } = ctx
+    let source = "$work/staged"
+    let tool = "$root/tools/panel"
+    run(command(esp, ["run", tool.clone(), "stage", panel.clone(), source.clone()]))?
+    let raw = std.sys.Fs.read(panel)?
+    raw.push(32)
+    std.sys.Fs.write("$work/unverified.c", raw)?
+    let error = reject(command(esp, ["run", tool, "stage", "$work/unverified.c", "$work/invalid"]),
+                   "modified panel source")?
+    require(std.text.contains(error, "SHA-256"), "unexpected panel rejection: $error")?
+    source
+}
+
+
+// Keep suites separate so each provides its own HAL. Integration instead
+// imports the pinned HAL and supplies only its MMIO layer.
+priv fn host(ctx: Context, panel: str)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let Context { esp, root, sdk, work } = ctx
+    let blood = std.sys.Env.var("BLOOD") ?? "blood"
+    let tests = "$root/tests/boards/sensecap-watcher"
+    let source = if panel == "" { "$root/boards/sensecap-watcher" } else { stage_panel(ctx, panel)? }
+    check_imports(ctx, source)?
+    for name in ["host", "panel", "touch", "battery", "audio", "mic", "recovery", "integration"] {
+        std.sys.Stdio.write_out("Watcher host suite: $name\n")?
+        let dir = "$work/suites/$name"
+        std.sys.Fs.make_dir_all(dir)?
+        let dest = "$dir/watcher"
+        let stage = command(esp, ["stage", source.clone(), dest.clone(), "--tests", "$tests/$name.blood"])
+        if name == "panel" && panel != "" { stage.args.push("$tests/panel_init.blood") }
+        run(stage)?
+        if name == "integration" {
+            run(command(esp, ["stage", "$sdk/esp-hal/esp32s3", "$dir/hal"]))?
+            std.sys.write_text("$dir/workspace.blood", r#"Workspace { members: ["hal", "watcher"] }"#)?
+            std.sys.write_text("$dest/package.blood",
+                r#"Package { name: "watcher", caps: [], deps: [Dep { name: "esp32s3_hal" }] }"#)?
+        }
+        let cmd = command(blood, ["test", "--db", "$dir/db", "--no-color", "--ubsan"])
+        std.sys.in_dir(mut cmd, dest)
+        run(cmd)?
+    }
+}

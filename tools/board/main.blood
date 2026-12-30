@@ -1,0 +1,117 @@
+namespace board
+
+priv struct Invalid { message: str }
+priv struct ImageFiles { elf: str, bin: str }
+
+priv fn invoke(program: str, args: [str]) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    let result = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output } => {
+            fail Invalid { message: "command failed ($program)\n${output.stdout}${output.stderr}" }
+        },
+        _ => ?,
+    }
+    if result.stderr != "" { std.sys.Stdio.write_err_bytes(result.stderr)? }
+    result.stdout
+}
+
+// docs/watcher-flash.md and ESP-IDF v6.0.2 esp_app_format.h. Check the
+// physical header independently of the generic packer and ELF verifier.
+// DIO, 32 MiB at 40 MHz, WP 0xee, S3 ID 9, both full revisions v0.2.
+priv fn watcher_profile(image: [u8]) -> bool {
+    image.len() >= 24 && image.len() < 0x8000 &&
+        image[..4] == b"\xe9\x02\x02\x50" &&
+        image[8..24] == b"\xee\x00\x00\x00\x09\x00\x00\x02\x00\x02\x00\x00\x00\x00\x00\x01"
+}
+
+priv fn image_command(esp: str, action: str, files: ImageFiles) -> str
+    needs { std.sys.Process, std.sys.Stdio } fails { Invalid, std.sys.IoError } {
+    // docs/watcher-flash.md. The generic tools take decimal header values.
+    invoke(esp, [action.clone(), files.elf.clone(), files.bin.clone(), "--profile", "80", "2", "2", "32767"])?
+}
+
+priv fn verify(esp: str, files: ImageFiles) -> (Vec<u8>, str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let image = std.sys.Fs.read(files.bin)?
+    if !watcher_profile(image) {
+        fail Invalid { message: "expected Watcher S3 v0.2 header and image below 32 KiB" }
+    }
+    let report = image_command(esp, "verify", files)?
+    (image, report)
+}
+
+priv fn pack(esp: str, source: str, dest: str)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { Invalid, std.sys.IoError } {
+    // Use one snapshot across both commands. Keep even a partially valid
+    // image away from the caller's path until all checks have passed.
+    let (pid, nonce) = std.sys.Fs.temp_seed("watcher")
+    let base = std.sys.temp_dir()
+    let tmp = "$base/watcher-$pid-$nonce"
+    std.sys.Fs.create_dir_mode(tmp, 0o700)?
+    defer std.sys.Fs.remove_tree(tmp)?
+    let files = ImageFiles { elf: "$tmp/input.elf", bin: "$tmp/watcher.bin" }
+    let _ = std.sys.Fs.copy_file(source, files.elf)?
+    let _ = invoke(esp, ["verify", "--elf", files.elf.clone()])?
+    let _ = image_command(esp, "pack", files)?
+    let (image, report) = verify(esp, files)?
+    let fd = std.sys.Fs.open(dest, .CreateNew)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, image)?
+    let hash = std.enc.hex_str(std.crypto.sha256(image))
+    std.sys.Stdio.write_out("Watcher $report")?
+    std.sys.Stdio.write_out("Watcher S3 v0.2 SHA-256 $hash\n")?
+    std.sys.Stdio.write_out("Offset 0x0 replaces the bootloader. This tool did not access a device.\n")?
+}
+
+priv fn compile(esp: str, args: [str])
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } fails { Invalid, std.sys.IoError } {
+    let bsp = std.sys.Fs.resolve(args[0])?
+    let sdk = std.sys.Fs.resolve(args[1])?
+    let work = std.sys.Fs.resolve(args[2])?
+    let src = "$bsp/boards/sensecap-watcher"
+    if args.len() == 5 {
+        src = "$work/panel"
+        let report = invoke("/usr/bin/env", ["ESP_BLOOD_BSP_ROOT=$bsp", esp.clone(), "run",
+                          "$bsp/tools/panel", "stage", args[4].clone(), src.clone()])?
+        std.sys.Stdio.write_out(report)?
+    }
+    let header = "$work/hal/esp32s3_hal.h"
+    let imports = invoke(esp, ["abi", "imports", src.clone(), header])?
+    let command = Vec.new<str>()
+    for item in ["abi", "compile", sdk, src, "watcher", "watcher_", "$work/watcher", "--constants"] {
+        command.push(item.clone())
+    }
+    for name in imports.lines() {
+        if name != "" { command.push(name.clone()) }
+    }
+    std.sys.Stdio.write_out(invoke(esp, command)?)?
+}
+
+priv fn run(args: [str]) needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs }
+    fails { Invalid, std.sys.IoError } {
+    let esp = std.sys.Env.var_non_empty("ESP") ?? fail Invalid { message: "run via esp run tools/board" }
+    if args.len() == 3 && args[0] == "pack" {
+        pack(esp, args[1], args[2])?
+    } else if args.len() == 3 && args[0] == "verify" {
+        let (_, report) = verify(esp, ImageFiles { elf: args[1].clone(), bin: args[2].clone() })?
+        std.sys.Stdio.write_out("Watcher $report")?
+    } else if args.len() == 3 || (args.len() == 5 && args[3] == "--panel-source") {
+        compile(esp, args)?
+    } else {
+        fail Invalid { message: "usage: board BSP SDK WORK [--panel-source PATH] | board pack|verify ELF BIN" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let error = try {
+        run(std.os.args())?
+        return 0
+    } catch {
+        Invalid { message } => message,
+        std.sys.IoError { path, kind } => "$path: $kind",
+    }
+    std.sys.Stdio.eprintln("Watcher: $error")
+    1
+}

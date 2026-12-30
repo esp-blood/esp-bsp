@@ -1,0 +1,280 @@
+namespace watcher
+
+// Seeed SenseCAP-Watcher-Firmware 8e37f7cc, components/sensecap-watcher/
+// {include/sensecap-watcher.h,sensecap-watcher.c}. TI PCA9535 SCPS129K Table 8-3.
+// Keep expected pins and register numbers independent of board.blood.
+priv const HOST_POLLS: i32 = 23
+
+@derive(Copy)
+priv struct BoardState {
+    reg: [i32; 8] = [0; 8],
+    mismatch: i32 = -1,
+    writes: i32 = 0,
+    sda: i32 = 1,
+    scl: i32 = 1,
+    phases: [i32; 3] = [0; 3],
+    channel: i32 = 0,
+    duty: i32 = -1,
+    calls: i32 = 0,
+    fail_at: i32 = 0,
+}
+
+priv fn BoardState.verify(s: BoardState, actual: i32, expected: i32, calls: i32) {
+    if s.fail_at != 0 {
+        assert actual == -4 && s.calls == s.fail_at
+    } else {
+        assert actual == expected && s.calls == calls
+    }
+}
+
+test "I2C0 handoff stops on either low line or any failed setup step" {
+    for fail_at in 0i32..=7 {
+        provide { BoardFake } {
+            BoardProbe.set(BoardState { fail_at })
+            let status = bus_init()
+            BoardProbe.get().verify(status, 0, 7)
+            assert BoardProbe.get().writes == 0
+        }
+    }
+    for held in [BoardState { sda: 0 }, BoardState { scl: 0 }] {
+        provide { BoardFake } {
+            BoardProbe.set(held)
+            let status = bus_init()
+            BoardProbe.get().verify(status, -8, 4)
+        }
+    }
+}
+
+test "button and LCD power reject invalid budgets before I/O" {
+    provide { BoardFake } {
+        for invalid in [0i32, 65536] {
+            assert button(invalid) == -1
+            assert lcd_power_on(invalid) == -1
+            assert BoardProbe.get().calls == 0
+        }
+    }
+}
+
+test "button reads active-low input through either polarity and requires input mode" {
+    let input = BoardState {}
+    input.reg[6] = 0xff
+    provide { BoardFake } {
+        for level in 0i32..256 {
+            for polarity in [0i32, 255] {
+                input.reg[0] = level
+                input.reg[4] = polarity
+                BoardProbe.set(input)
+                let result = button(HOST_POLLS)
+                BoardProbe.get().verify(result, if ((level ^ polarity) & 8) == 0 { 1 } else { 0 }, 3)
+                assert BoardProbe.get().writes == 0
+            }
+        }
+        for fail_at in 1i32..=3 {
+            BoardProbe.set(BoardState { fail_at, ..input })
+            let result = button(HOST_POLLS)
+            BoardProbe.get().verify(result, 0, 3)
+        }
+        input.reg[6] = 0xf7
+        BoardProbe.set(input)
+        let result = button(HOST_POLLS)
+        BoardProbe.get().verify(result, -8, 1)
+        assert BoardProbe.get().writes == 0
+    }
+}
+
+priv fn lcd_state(latch: i32, direction: i32) -> BoardState {
+    let s = BoardState {}
+    s.reg[3] = latch
+    s.reg[7] = direction
+    s
+}
+
+test "LCD power preserves unrelated bits and skips unchanged writes for every byte pair" {
+    provide { BoardFake } {
+        for latch in 0i32..256 {
+            for direction in 0i32..256 {
+                BoardProbe.set(lcd_state(latch, direction))
+                assert lcd_power_on(HOST_POLLS) == 0
+                let s = BoardProbe.get()
+                assert s.reg[3] == (latch | 2) && s.reg[7] == (direction & 0xfd)
+                let preload = if (latch & 2) == 0 { 1 } else { 0 }
+                let enable = if (direction & 2) != 0 { 1 } else { 0 }
+                assert s.writes == preload + enable && s.calls == 4 + s.writes
+            }
+        }
+    }
+}
+
+test "LCD power checks both readbacks and recovers from partially applied transfers" {
+    let initial = lcd_state(0x55, 0xaa)
+    provide { BoardFake } {
+        for mismatch in [3i32, 7] {
+            BoardProbe.set(BoardState { mismatch, ..initial })
+            let status = lcd_power_on(HOST_POLLS)
+            BoardProbe.get().verify(status, -8, if mismatch == 3 { 4 } else { 6 })
+            assert BoardProbe.get().writes == (if mismatch == 3 { 1 } else { 2 })
+        }
+        for fail_at in 1i32..=6 {
+            BoardProbe.set(BoardState { fail_at, ..initial })
+            let status = lcd_power_on(HOST_POLLS)
+            BoardProbe.get().verify(status, 0, 6)
+            BoardProbe.set(BoardState { reg: BoardProbe.get().reg })
+            assert lcd_power_on(HOST_POLLS) == 0
+            assert BoardProbe.get().reg[3] == 0x57 && BoardProbe.get().reg[7] == 0xa8
+        }
+    }
+}
+
+test "wheel samples A B A and rejects changing phases and failed GPIO calls" {
+    provide { BoardFake } {
+        for fail_at in 0i32..=2 {
+            BoardProbe.set(BoardState { fail_at })
+            let status = wheel_init()
+            BoardProbe.get().verify(status, 0, 2)
+        }
+        for state in 0i32..4 {
+            let a = state >> 1
+            let b = state & 1
+            for fail_at in 0i32..=3 {
+                BoardProbe.set(BoardState { phases: [a, b, a], fail_at })
+                let sample = wheel_read()
+                BoardProbe.get().verify(sample, state, 3)
+            }
+            BoardProbe.set(BoardState { phases: [a, b, a ^ 1] })
+            assert wheel_read() == -8
+        }
+    }
+}
+
+test "wheel reports PCNT direction, missed transitions and invalid states" {
+    // CodeCraft e9305c77 bsp_knob.c, PCNT sign for each previous and next AB.
+    let delta: [[i32; 4]; 4] = [[0, -1, 1, -3], [1, 0, -3, -1], [-1, -3, 0, 1], [-3, 1, -1, 0]]
+    for a in -1i32..=4 {
+        for b in -1i32..=4 {
+            let invalid = a < 0 || b < 0 || a > 3 || b > 3
+            assert wheel_step(a, b) == (if invalid { -2 } else { delta[a.to_u64()][b.to_u64()] })
+        }
+    }
+}
+
+test "backlight stops the channel after failed setup and clamps duty to 0 through 100 percent" {
+    provide { BoardFake } {
+        for fail_at in 0i32..=3 {
+            BoardProbe.set(BoardState { fail_at })
+            let status = backlight_init()
+            BoardProbe.get().verify(status, 0, 3)
+            if fail_at >= 2 { assert BoardProbe.get().channel == 0 }
+        }
+        for percent in -1i32..=101 {
+            BoardProbe.set(BoardState {})
+            assert backlight_set(percent) == 0
+            let duty = if percent < 0 { 0 } else if percent > 100 { 1024 } else { percent * 1024 / 100 }
+            assert BoardProbe.get().calls == 1 && BoardProbe.get().duty == duty
+        }
+        BoardProbe.set(BoardState { fail_at: 1 })
+        assert backlight_set(50) == -4 && BoardProbe.get().calls == 1
+    }
+}
+
+priv fn host_reply(bus: std.cell.Cell<BoardState>, value: i32) -> i32 {
+    let s = bus.get()
+    s.calls += 1
+    assert s.fail_at == 0 || s.calls <= s.fail_at
+    bus.set(s)
+    if s.calls == s.fail_at { -4 } else { value }
+}
+
+priv service BoardProbe {
+    fn get() -> BoardState
+    fn set(value: BoardState)
+}
+
+// Seeed 8e37f7cc sensecap-watcher.h and sensecap-watcher.c,
+// ESP-IDF v6.0.2 ESP32-S3 clk_tree_defs.h, TI PCA9535 SCPS129K Table 8-3.
+priv layer BoardFake: BoardHal, BoardProbe {
+    let bus: std.cell.Cell<BoardState> = std.cell.Cell.new(BoardState {})
+    fn get() -> BoardState { bus.get() }
+    fn set(value: BoardState) { bus.set(value) }
+    fn claim_input(pin: i32, pull: i32) -> i32 {
+        let n = bus.get().calls
+        assert n < 2 && pin == (if n == 0 { 41 } else { 42 }) && pull == 0
+        host_reply(bus, 0)
+    }
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        let n = bus.get().calls
+        if pin == 8 {
+            assert n == 1 && initial == 0 && open_drain == 0 && pull == 0
+        } else {
+            assert n < 2 && pin == (if n == 0 { 47 } else { 48 })
+            assert initial == 1 && open_drain == 1 && pull == 0
+        }
+        host_reply(bus, 0)
+    }
+    fn read(pin: i32) -> i32 {
+        let s = bus.get()
+        if pin == 47 || pin == 48 {
+            assert (pin == 47 && s.calls == 2) || (pin == 48 && s.calls == 3)
+            return host_reply(bus, if pin == 47 { s.sda } else { s.scl })
+        }
+        assert s.calls < 3 && pin == (if s.calls == 1 { 42 } else { 41 })
+        host_reply(bus, s.phases[s.calls.to_u64()])
+    }
+    fn enable() -> i32 {
+        assert bus.get().calls == 4
+        host_reply(bus, 0)
+    }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 {
+        assert bus.get().calls == 5 && xtal_hz == 40000000 && bus_hz == 400000
+        host_reply(bus, 0)
+    }
+    fn route(scl: i32, sda: i32) -> i32 {
+        assert bus.get().calls == 6 && scl == 48 && sda == 47
+        host_reply(bus, 0)
+    }
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 {
+        assert address == 0x21 && reg >= 0 && reg < 8 && polls == HOST_POLLS
+        let s = bus.get()
+        let changed = if s.writes > 0 && s.mismatch == reg { 1 } else { 0 }
+        host_reply(bus, s.reg[reg.to_u64()] ^ changed)
+    }
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 {
+        assert address == 0x21 && polls == HOST_POLLS && (reg == 3 || reg == 7)
+        let s = bus.get()
+        if reg == 7 {
+            assert (s.reg[3] & 2) != 0 && value == (s.reg[7] & 0xfd)
+        } else {
+            assert value == (s.reg[3] | 2)
+        }
+        // A failed transfer can still reach the expander.
+        s.reg[reg.to_u64()] = value
+        s.writes += 1
+        bus.set(s)
+        host_reply(bus, 0)
+    }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 {
+        let s = bus.get()
+        assert s.calls == 0 && ch == 1 && timer == 1 && hz == 5000 && duty == 0
+        s.channel = ch
+        bus.set(s)
+        host_reply(bus, 0)
+    }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 {
+        let s = bus.get()
+        assert s.fail_at >= 2 && s.calls == s.fail_at && s.channel == 1 && ch == 1 && timer == 1
+        s.channel = 0
+        bus.set(s)
+        0
+    }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 {
+        let s = bus.get()
+        assert s.calls == 2 && s.channel == 1 && ch == 1 && timer == 1 && pin == 8
+        host_reply(bus, 0)
+    }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 {
+        assert ch == 1 && timer == 1
+        let s = bus.get()
+        s.duty = level
+        bus.set(s)
+        host_reply(bus, 0)
+    }
+}

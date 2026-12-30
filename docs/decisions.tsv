@@ -8,3 +8,4 @@ ts	phase	decision	why	evidence	result
 2026-12-30T13:04:49Z	release	Track image contents separately from source inputs	The panel sequence survives in shipped bytes	docs/licensing.md	Two retained pairs contain one 2856-byte stream. A bad source and mismatched pair were rejected
 2026-12-30T13:12:16Z	watcher	Keep the DAC on across a bounded playback sequence	A single 64 ms buffer was hard to hear on the first unit	tests/boards/sensecap-watcher/audio.c	Reject overlap and abort at the first fault in each of eight positions
 2026-12-30T13:53:49Z	scope	Maintain reusable board support and physical image profiles	Allow independent review and versioning	AGENTS.md	Use a separate repository and verification procedure
+2026-12-30T15:13:50Z	tools	Exercise Watcher board support through Blood	Check production services with independent mock devices	tests/check and tools/panel	38 host tests without panel data, 39 with optional data and 59 FFI entries verified

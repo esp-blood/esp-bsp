@@ -73,7 +73,7 @@ value without a framebuffer. CS stays low across RAMWR data chunks,
 following Espressif's
 [color transfer](https://github.com/espressif/esp-idf/blob/7101770dc6db2667b3c477cc31365dd1acd6db4e/components/esp_lcd/spi/esp_lcd_panel_io_spi.c#L320-L412).
 Use a polling budget large enough for a full 16,384-pixel chunk.
-The [host integration test](../tests/boards/sensecap-watcher/integration.c)
+The [host integration test](../tests/boards/sensecap-watcher/integration.blood)
 checks the three commands, RGB565 byte order, final partial chunk and
 failure paths. A full screen takes 13 SPI3 launches in this model.
 Check visible output across chunk boundaries and measure elapsed time
@@ -83,30 +83,31 @@ on the board.
 
 Provide the exact [Espressif driver source](https://github.com/espressif/esp-iot-solution/blob/1f855ac00e3fdb33773c8ba5893d4f98f1d9b576/components/display/lcd/esp_lcd_spd2010/esp_lcd_spd2010.c)
 from `espressif/esp_lcd_spd2010` 1.0.2. If a local copy is available,
-set `PANEL_SOURCE` to its path. Otherwise download the pinned file once
-outside the checkout. Run from the esp-bsp root in Bash.
+set `PANEL_SOURCE` to its absolute path. Otherwise use the
+[download helper](../tools/ci/panel.sh) to fetch the pinned file once
+outside the checkout. After [host setup](watcher.md#board-checks),
+run from the esp-bsp root in Bash.
 
 ```bash
 work=$(mktemp -d)
 export PANEL_SOURCE="$work/esp_lcd_spd2010.c"
-curl -fL --proto '=https' https://raw.githubusercontent.com/espressif/esp-iot-solution/1f855ac00e3fdb33773c8ba5893d4f98f1d9b576/components/display/lcd/esp_lcd_spd2010/esp_lcd_spd2010.c -o "$PANEL_SOURCE"
-echo "96abc66d799b4afc195e375ac3b75b957a24fc16c5e15948c0d1f0c77bdf9536  $PANEL_SOURCE" | shasum -a 256 -c -
+bash tools/ci/panel.sh
 ```
 
-After [host setup](watcher.md#board-checks), run the panel replay without
-connecting a device.
+Check the local file and replay the startup commands offline without a device.
 
 ```bash
-python3 tests/check-watcher-bsp.py host --panel-source "$PANEL_SOURCE"
+esp run tools/panel check "$PANEL_SOURCE"
+esp run tests/check host --panel-source "$PANEL_SOURCE"
 ```
 
-The [staging tool](../tools/watcher_panel.py) reads the driver as data.
+The [staging tool](../tools/panel) reads the driver as data.
 It requires file SHA-256
 `96abc66d799b4afc195e375ac3b75b957a24fc16c5e15948c0d1f0c77bdf9536`
 and checks the packed sequence against an independent digest before writing.
 The output includes a private 2,856-byte Blood constant. Each record holds
 command, byte count, delay in milliseconds and four zero-padded data bytes.
-The [host replay](../tests/boards/sensecap-watcher/panel.c) checks the entire
+The [host replay](../tests/boards/sensecap-watcher/panel_init.blood) checks the entire
 sequence, delays, frame widths and error propagation at each HAL call.
 
 The upstream [license](https://github.com/espressif/esp-iot-solution/blob/1f855ac00e3fdb33773c8ba5893d4f98f1d9b576/components/display/lcd/esp_lcd_spd2010/license.txt)

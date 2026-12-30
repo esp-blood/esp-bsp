@@ -1,0 +1,37 @@
+namespace panel
+
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { PanelError, std.sys.IoError, std.Malformed } {
+    let make = args.len() == 3 && args[0] == "stage"
+    let check = (args.len() == 2 || args.len() == 4) && args[0] == "check"
+    if !make && !check {
+        fail PanelError { message: "usage: panel stage SOURCE DESTDIR | panel check SOURCE [ELF BIN]" }
+    }
+
+    let stream = startup(std.sys.Fs.read(args[1])?)?
+    if make {
+        let root = std.sys.Env.var_non_empty("ESP_BLOOD_BSP_ROOT") ?? "."
+        stage(root, args[2], stream)?
+    } else if args.len() == 4 {
+        for path in args[2..] {
+            if !embedded_once(std.sys.Fs.read(path)?, stream) {
+                fail PanelError { message: "expected one copy of the startup records in $path" }
+            }
+        }
+    }
+    let size = stream.len()
+    std.sys.Stdio.write_out("Verified $size packed panel bytes\n")?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let error = try {
+        run(std.os.args())?
+        return 0
+    } catch {
+        PanelError { message } => message,
+        std.sys.IoError { path, kind } => "$path: $kind",
+        std.Malformed { .. } => "invalid text in Watcher package",
+    }
+    std.sys.Stdio.eprintln("watcher panel: $error")
+    1
+}

@@ -1,0 +1,37 @@
+namespace check
+
+// The Watcher package uses literal watcher_* exports and esp32s3_* imports.
+priv fn bindings(source: str) -> Vec<str> {
+    let fields = source.split("\"")
+    let names: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i + 1 < fields.len() {
+        let name = fields[i]
+        if name.starts_with("watcher_") || name.starts_with("esp32s3_") {
+            names.push(name.clone())
+        }
+        i = i + 2
+    }
+    names
+}
+
+priv fn board_ffi(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, Violation } {
+    let manifest = "$dir/package.blood"
+    let actual: Set<str> = Set.new()
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.ends_with(".blood") && entry.name != "package.blood" {
+            for name in move bindings(read("$dir/${entry.name}")?) { let _ = actual.insert(move name) }
+        }
+    }
+    let count = actual.len()
+    if count == 0 { fail Violation { detail: "$dir has no Watcher FFI bindings" } }
+    for name in bindings(read(manifest)?) {
+        if !actual.remove(name) {
+            fail Violation { detail: "$manifest has a duplicate or unused FFI entry: $name" }
+        }
+    }
+    if !actual.is_empty() {
+        fail Violation { detail: "$manifest is missing FFI entries: ${actual.items()}" }
+    }
+    std.sys.Stdio.write_out("$manifest: $count FFI entries\n")?
+}

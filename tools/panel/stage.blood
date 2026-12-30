@@ -1,0 +1,71 @@
+namespace panel
+
+// A file-scope constant keeps the table in read-only data. A local array
+// materializes 2,856 bytes on the stack and imports memset on every call.
+priv fn render(stream: [u8]) -> str {
+    let body = std.text.Builder.with_capacity(stream.len() * 4 + 1300)
+    body.push_line("// SPDX-FileCopyrightText: 2023 Espressif Systems (Shanghai) CO LTD")
+    body.push_line("// SPDX-License-Identifier: Apache-2.0")
+    body.push_line("// Modified from esp_lcd_spd2010.c 1.0.2, SHA-256 $SOURCE_SHA256.")
+    body.push_line("// Generated for Watcher RGB565. Commands repacked as indexed Blood records.")
+    body.push_line("namespace watcher\n")
+    let size = stream.len()
+    let count = size / 7
+    body.push_line("priv const PANEL_INIT_COUNT: i32 = $count")
+    body.push_str("priv const PANEL_INIT_DATA: [u8; $size] = b\"")
+    for value in stream {
+        body.push_str("\\x")
+        body.push_hex(value.to_u64(), 2, .Lower)
+    }
+    body.push_str(r#""
+
+@export("watcher_panel_init_count")
+pub fn panel_init_count() -> i32 {
+    PANEL_INIT_COUNT
+}
+
+@export("watcher_panel_init_step")
+pub fn panel_init_step(index: i32, polls: i32) -> i32 needs { PanelBus } {
+    if index < 0 || index >= PANEL_INIT_COUNT || polls < 1 || polls > 65535 { return -1 }
+    let table: [u8] = PANEL_INIT_DATA
+    let i = index.to_u64() * 7u64
+    let lo = table[i + 3].to_u32() | (table[i + 4].to_u32() << 8u32)
+    let hi = table[i + 5].to_u32() | (table[i + 6].to_u32() << 8u32)
+    let status = panel_param(table[i].to_i32(), table[i + 1].to_i32(), lo | (hi << 16u32), polls)
+    if status != 0 { return status }
+    table[i + 2].to_i32()
+}
+"#)
+    std.text.Builder.finish(move body)
+}
+
+priv fn stage(bsp: str, dest: str, stream: [u8])
+    needs { std.sys.Fs } fails { PanelError, std.sys.IoError, std.Malformed } {
+    let root = std.sys.Fs.resolve(bsp)?
+    let out = std.sys.Fs.resolve(dest)?
+    if out == root || out.starts_with("$root/") {
+        fail PanelError { message: "stage the vendor-derived package outside the repository" }
+    }
+    let board = "$root/boards/sensecap-watcher"
+    let manifest = std.sys.Fs.read_text("$board/package.blood")?
+    let key = "symbols: ["
+    if manifest.split(key).len() != 2 || std.sys.Fs.exists("$board/panel_init.blood")? {
+        fail PanelError { message: "unexpected Watcher package" }
+    }
+    let symbols = r#"symbols: [
+            "watcher_panel_init_count",
+            "watcher_panel_init_step","#
+    std.sys.Fs.make_dir_all(out)?
+    let listing = std.sys.Fs.list_lossless(out)?
+    if listing.entries.len() != 0 || listing.invalid.len() != 0 {
+        fail PanelError { message: "expected an empty staging directory" }
+    }
+    for file in std.sys.Fs.list(board)? {
+        let name = file.name
+        if name.ends_with(".blood") && name != "package.blood" {
+            let _ = std.sys.Fs.copy_file("$board/$name", "$out/$name")?
+        }
+    }
+    std.sys.Fs.write_atomic("$out/package.blood", manifest.replace(key, symbols))?
+    std.sys.Fs.write_atomic("$out/panel_init.blood", render(stream))?
+}

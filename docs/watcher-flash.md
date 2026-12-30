@@ -7,27 +7,28 @@ off devices.
 
 ## Build and check the file
 
-Prepare the [standalone tools](https://github.com/esp-blood/esp-hal/blob/main/docs/standalone.md#prepare-the-tools) with esptool
-5.7.0. Set `WATCHER_ELF` to the unstripped board application linked with
-[esp-rt](https://github.com/esp-blood/esp-hal/blob/main/docs/rt.md) and already tested in RAM. Run these offline commands from the
-esp-bsp root with a sibling SDK checkout containing the [pinned commit](../sdk.rev).
-Set `ESP_BLOOD_ROOT` if the SDK is elsewhere. The [packer](../tools/pack_watcher.py)
-requires a new output path. The [native builder](https://github.com/esp-blood/demos/blob/main/docs/native.md#build) already
-packs and verifies its output.
+Set `WATCHER_ELF` to the unstripped board application linked with
+[esp-rt](https://github.com/esp-blood/esp-hal/blob/main/docs/rt.md) and already tested in RAM.
+Run from the esp-bsp root with the [Blood host compiler and esp launcher](watcher.md#board-checks).
+Packing and verification work offline without the SDK, ESP-IDF or esptool.
+The [packer](../tools/board/main.blood) requires a new output path.
+The [native builder](https://github.com/esp-blood/demos/blob/main/docs/native.md#build)
+already packs and verifies its output.
 
 ```bash
 out="$(mktemp -d)"
-python3 tools/pack_watcher.py pack "$WATCHER_ELF" "$out/watcher.bin"
-python3 tools/pack_watcher.py verify "$WATCHER_ELF" "$out/watcher.bin"
-esptool --chip esp32s3 image-info "$out/watcher.bin"
-python3 tests/check-watcher-image.py
+esp run tools/board pack "$WATCHER_ELF" "$out/watcher.bin"
+esp run tools/board verify "$WATCHER_ELF" "$out/watcher.bin"
 ```
 
 The verifier checks the [linker layout](https://github.com/esp-blood/esp-hal/blob/main/esp-rt/esp32s3/ram.ld), entry point,
 two RAM segments, initialized bytes, padding, XOR checksum and SHA-256 digest.
-The SDK's standalone CLI accepts only the QEMU profile. Use the esp-bsp
-verifier above for the physical image.
-The test builds temporary fixtures solely for validation.
+The board commands select the Watcher profile and check its header.
+Plain `esp pack` and `esp verify` default to the QEMU profile.
+
+To test the image checks against temporary fixtures, prepare the
+[pinned SDK and standalone tools](watcher.md#board-checks) and run
+`esp run tests/check image`.
 
 ## Boot contract
 

@@ -1,0 +1,32 @@
+namespace panel
+
+test "one FIFO word per record, including sleep-out with a dummy byte" {
+    let stream = Vec.new<u8>()
+    record(mut stream, 1, b"\x02", 3)?
+    append_row(mut stream, "{0x11, (uint8_t []){0x00}, 0, 120},")?
+    assert std.enc.hex_str(stream) == "0101030200000011007800000000"
+}
+
+test "reject a short list, a second FIFO word or an overflowing byte" {
+    for line in [
+        "{0x10, (uint8_t []){0x01}, 2, 0},",
+        "{0x10, (uint8_t []){0x01, 0x02, 0x03, 0x04, 0x05}, 5, 0},",
+        "{0x10, (uint8_t []){0x100}, 1, 0},",
+    ] {
+        let stream = Vec.new<u8>()
+        let result = try append_row(mut stream, line)
+        assert result is .Err(_)
+        assert stream.len() == 0
+    }
+}
+
+test "reject any unverified source before parsing" {
+    let result = try startup("not the pinned driver")
+    assert result is .Err(PanelError { message }) && message.contains("SHA-256")
+}
+
+test "check one copy in an image including a match at the end" {
+    assert embedded_once(b"abcd123", b"123")
+    assert !embedded_once(b"abcd12", b"123")
+    assert !embedded_once(b"123abc123", b"123")
+}

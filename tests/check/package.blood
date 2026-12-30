@@ -1,0 +1,4 @@
+Package {
+    name: "watcher_check"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

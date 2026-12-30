@@ -1,0 +1,59 @@
+namespace watcher
+
+// Only staged with the optional esp_lcd_spd2010 1.0.2 data. The expected
+// FNV-1a digest covers Seeed 8e37f7cc bsp_lcd_pannel_init and Espressif
+// esp_lcd_spd2010.c at esp-iot-solution 1f855ac0, in command order.
+priv fn digest_frame(digest: u32, frame: PanelTrace, delay: i32) -> u32 {
+    assert frame.count >= 2
+    let .Prepare(op, address, size, quad) = frame.calls[0] else {
+        assert false
+        return 0
+    }
+    assert op == 2 && (address & ~0xff00) == 0 && size >= 0 && size <= 4 && quad == 0
+    assert frame.calls[frame.count - 1] == .Send(65535)
+    let word = 0u32
+    if size == 0 {
+        assert frame.count == 2
+    } else {
+        assert frame.count == 3
+        let .Stage(slot, value) = frame.calls[1] else {
+            assert false
+            return 0
+        }
+        assert slot == 0
+        word = value
+    }
+    let hash = digest
+    for byte in [(address >> 8).to_u32(), size.to_u32(), delay.to_u32(),
+                 word, word >> 8u32, word >> 16u32, word >> 24u32] {
+        hash = (hash ^ (byte & 255u32)).wrapping_mul(16777619u32)
+    }
+    hash
+}
+
+test "SPD2010 startup replays 408 commands, both delays and every HAL fault" {
+    provide { PanelRecorder, PanelSpi } {
+        assert panel_init_count() == 408
+        assert panel_init_step(-1, 1) == -1
+        assert panel_init_step(408, 1) == -1
+        assert panel_init_step(std.i32.MAX, 1) == -1
+        assert panel_init_step(0, 0) == -1
+        assert panel_init_step(0, 65536) == -1
+        assert PanelLog.trace().count == 0
+
+        let digest = 2166136261u32
+        for i in 0i32..408i32 {
+            PanelLog.reset(0)
+            let delay = panel_init_step(i, 65535)
+            let expected: i32 = if i == 0 { 20 } else if i == 405 { 120 } else { 0 }
+            assert delay == expected
+            let frame = PanelLog.trace()
+            digest = digest_frame(digest, frame, delay)
+            for fault in 1..=frame.count {
+                PanelLog.reset(fault)
+                check_panel(frame.calls[0..frame.count], panel_init_step(i, 65535))
+            }
+        }
+        assert digest == 0x367a95b8u32
+    }
+}

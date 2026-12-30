@@ -1,0 +1,66 @@
+namespace watcher_check
+
+priv fn exports(header: str) -> Vec<str> fails { Invalid } {
+    let names = Vec.new<str>()
+    for line in std.text.lines(header) {
+        if !line.starts_with("extern ") || !std.text.contains(line, "(") { continue }
+        let parts = std.text.splitn(line, "(", 2)
+        let head = std.text.split_whitespace(parts[0])
+        require(head.len() == 3, "unexpected declaration: $line")?
+        names.push(head[2].clone())
+    }
+    require(!names.is_empty(), "no exports in probe header")?
+    names
+}
+
+priv fn verify_symbols(nm: str, entries: [str]) fails { Invalid } {
+    let live = Vec.new<str>()
+    for line in std.text.lines(nm) {
+        let words = std.text.split_whitespace(line)
+        if !words.is_empty() { live.push(words[words.len() - 1].clone()) }
+    }
+    for name in entries {
+        require(live.contains(name), "missing board probe entry: $name")?
+    }
+    for name in ["entry_roots", "probe_anchor", "esp_alloc_region"] {
+        require(!live.contains(name), "unexpected board probe entry: $name")?
+    }
+}
+
+priv fn target(ctx: Context, panel: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { Invalid, std.sys.IoError, std.Malformed } {
+    let Context { esp, root, sdk, work } = ctx
+    let probe = "$root/tests/boards/sensecap-watcher/probe"
+    let objects = "$work/objects"
+    let out = "$work/out"
+    let build = ["build", "--sdk", sdk.clone(), "esp32s3", "board_probe", probe, out.clone(), "--with", "esp-println"]
+    let prepare = command(esp, build)
+    prepare.args.append_cloned(["--prepare", objects.clone()])
+    run(prepare)?
+    let board = command(esp, ["run", "$root/tools/board", root.clone(), sdk.clone(), objects.clone()])
+    if panel != "" { board.args.append_cloned(["--panel-source", panel.clone()]) }
+    run(board)?
+
+    // Keep all board and console exports in the image. Only wheel decoding
+    // and console output execute under emulation.
+    let link = command(esp, build)
+    link.args.append_cloned(["--reuse", objects.clone(), "--insert", "$objects/watcher/watcher.o"])
+    let entries = Vec.new<str>()
+    for package in ["watcher", "esp_println"] {
+        let header = std.sys.Fs.read_text("$objects/$package/$package.h")?
+        entries.append_cloned(exports(header)?)
+    }
+    for name in entries { link.args.append_cloned(["--root", name.clone()]) }
+    run(link)?
+
+    let elf = "$out/image.elf"
+    let bin = "$out/image.bin"
+    let nm = capture(command("xtensa-esp-elf-nm", ["-g", elf.clone()]))?
+    verify_symbols(nm, entries)?
+    run(command(esp, ["verify", elf.clone(), bin.clone()]))?
+    if panel != "" {
+        run(command(esp, ["run", "$root/tools/panel", "check", panel.clone(), elf.clone(), bin.clone()]))?
+    }
+    run(command(esp, ["qemu", elf, bin, "--expect", "WATCHER BSP OK"]))?
+}

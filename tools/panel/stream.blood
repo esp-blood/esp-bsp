@@ -1,0 +1,79 @@
+namespace panel
+
+// espressif/esp-iot-solution 1f855ac00e3fdb33773c8ba5893d4f98f1d9b576,
+// components/display/lcd/esp_lcd_spd2010/esp_lcd_spd2010.c (1.0.2, Apache-2.0).
+priv const SOURCE_SHA256: str = "96abc66d799b4afc195e375ac3b75b957a24fc16c5e15948c0d1f0c77bdf9536"
+priv const STREAM_SHA256: str = "dd5a045bba28dd8ab74ac55b347c68053f0895b0bbe29e3a6362b04b9daa6f47"
+
+priv struct PanelError { message: str }
+
+priv fn record(mut stream: Vec<u8>, command: u8, data: [u8], delay: u8) fails { PanelError } {
+    if data.len() > 4 { fail PanelError { message: "expected a single FIFO word" } }
+    stream.push(command)
+    stream.push(data.len().to_u8())
+    stream.push(delay)
+    stream.push_bytes(data)
+    for _ in data.len()..4 { stream.push(0) }
+}
+
+priv fn byte(s: str, radix: u8) -> u8 fails { PanelError } {
+    let bad = PanelError { message: "invalid byte $s" }
+    let digits = if radix == 16 { s.strip_prefix("0x") ?? fail bad } else { s.clone() }
+    let n = std.num.parse_u64_radix(digits, radix) ?? fail bad
+    if n > 255 { fail bad }
+    n.to_u8()
+}
+
+// Parse only the literal row format in the pinned driver. The final sleep-out
+// has dummy storage but its declared parameter count is zero.
+priv fn append_row(mut stream: Vec<u8>, line: str) fails { PanelError } {
+    let bad = PanelError { message: "unsupported default table entry" }
+    let row = line.strip_prefix("{") ?? fail bad
+    let cmd = row.split_once(", (uint8_t []){") ?? fail bad
+    let args = cmd.after.split_once("}, ") ?? fail bad
+    let suffix = args.after.strip_suffix("},") ?? fail bad
+    let fields = suffix.split_once(", ") ?? fail bad
+    let count = byte(fields.before, 10)?.to_u64()
+    let data = Vec.new<u8>()
+    for part in args.before.split(", ") { data.push(byte(part, 16)?) }
+    if count > data.len() { fail PanelError { message: "short parameter list" } }
+    record(mut stream, byte(cmd.before, 16)?, data[..count], byte(fields.after, 10)?)?
+}
+
+priv fn startup(raw: [u8]) -> Vec<u8> fails { PanelError } {
+    // Verify the exact bytes parsed here. Never execute or preprocess the C file.
+    if std.enc.hex_str(std.crypto.sha256(raw)) != SOURCE_SHA256 {
+        fail PanelError { message: "expected esp_lcd_spd2010.c 1.0.2 SHA-256 $SOURCE_SHA256" }
+    }
+    let missing = PanelError { message: "missing default startup table" }
+    let source = std.bytes.to_str(raw) ?? fail missing
+    let start = source.split_once("vendor_specific_init_default[] = {") ?? fail missing
+    let table = start.after.split_once("};") ?? fail missing
+
+    // Seeed-Studio/SenseCAP-Watcher-Firmware 8e37f7cc bsp_lcd_pannel_init
+    // and esp_lcd_spd2010.c lines 78–95, 179–194, 608–668. Software reset,
+    // user command set, RGB, 16 bits per pixel.
+    let stream = Vec.with_capacity<u8>(408 * 7)
+    record(mut stream, 0x01, b"", 20)?
+    record(mut stream, 0xff, b"\x20\x10\x00", 0)?
+    record(mut stream, 0x36, b"\x00", 0)?
+    record(mut stream, 0x3a, b"\x55", 0)?
+    for line in table.before.lines() {
+        let row = line.trim()
+        if row != "" && !row.starts_with("//") { append_row(mut stream, row)? }
+    }
+
+    // esp_lcd_spd2010.c lines 715–732, 751–765. Watcher mirror(false,false),
+    // then display on. No user-page MADCTL overrides in this table.
+    record(mut stream, 0x36, b"\x00", 0)?
+    record(mut stream, 0x29, b"", 0)?
+    if stream.len() != 408 * 7 || std.enc.hex_str(std.crypto.sha256(stream)) != STREAM_SHA256 {
+        fail PanelError { message: "unexpected Watcher startup sequence" }
+    }
+    stream
+}
+
+priv fn embedded_once(image: [u8], stream: [u8]) -> bool {
+    let first = std.bytes.find(image, 0, image.len(), stream)
+    first < image.len() && std.bytes.find(image, first + 1, image.len(), stream) == image.len()
+}

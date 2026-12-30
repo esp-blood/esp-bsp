@@ -81,8 +81,8 @@ A failed shutdown requires a new board initialization.
   chapters 3 and 28 describe GDMA and full-duplex I2S.
   [esp-hal v2](https://github.com/esp-rs/esp-hal/blob/2332dba50b78db7cb5c64eeecbde4b3560f188e5/esp-hal/src/i2s/master/low_level/v2.rs)
   provides the RX frame reference.
-- From the SDK root, `./tests/check-hal.sh host` checks the [DMA simulation](https://github.com/esp-blood/esp-hal/blob/main/tests/hal/i2s_level.c)
+- From the SDK root, `./tests/check-hal.sh host` checks the [DMA simulation](https://github.com/esp-blood/esp-hal/blob/main/tests/hal/i2s_level.blood)
   with synthetic samples and fault injection.
-- From the esp-bsp root, `python3 tests/check-watcher-bsp.py host` checks the
-  [codec simulation](../tests/boards/sensecap-watcher/mic.c).
+- From the esp-bsp root, `esp run tests/check host` checks the
+  [codec simulation](../tests/boards/sensecap-watcher/mic.blood).
   See [RAM test results](https://github.com/esp-blood/demos/blob/main/docs/watcher-validation.md#memory-microphone-and-scheduler) for the physical observations.

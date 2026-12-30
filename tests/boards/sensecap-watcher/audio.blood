@@ -1,0 +1,277 @@
+namespace watcher
+
+// Seeed schematic 3ca69aef U14, U12, U19 and 8e37f7cc sensecap-watcher.h.
+// ES8311 rev 10.0 §8 and TI PCA9535 SCPS129K tables 8-5 and 8-7.
+priv const DAC: i32 = 0x18
+priv const EXP: i32 = 0x21
+priv const PA: i32 = 0x10
+priv const AUDIO_POLLS: i32 = 127
+// Internal DRAM, disjoint allocations per ESP32-S3 TRM §3.4.6.
+priv const AUDIO_SRC: u32 = 0x3fcb0000u32
+priv const BLOCK_SIZE: u32 = 4080u32
+priv const AUDIO_DESC: u32 = AUDIO_SRC + 4096u32
+priv const SEQUENCE_DESC: u32 = AUDIO_SRC + 32768u32
+
+@derive(Copy)
+priv struct AudioState {
+    reg: [i32; 256] = [0i32; 256],
+    latch: i32 = 0x96,
+    dir: i32 = 0xfd,
+    calls: i32 = 0,
+    fault: i32 = 0,
+    drop_write: i32 = -1,
+    dma: bool = false,
+    clock: bool = false,
+    routed: bool = false,
+    pins: u32 = 0,
+    tx: i32 = 0,
+    enabled: i32 = 0,
+    stuck: bool = false,
+    released: bool = false,
+    tx_error: i32 = 0,
+    lost_shutdown: bool = false,
+    blocks: i32 = 1,
+    fail_at: i32 = 0,
+    time: u32,
+    start: u32 = 0,
+}
+
+priv fn AudioState.new() -> AudioState {
+    let hw = AudioState { time: 0xffffffffu32 - 2000u32 }
+    hw.reg[0xfd] = 0x83
+    hw.reg[0xfe] = 0x11
+    hw.reg[0x32] = 0xff
+    hw.reg[0x12] = 2
+    hw
+}
+
+// Inject the error after committing the operation. A failed transfer
+// may already have changed the DAC registers or the expander outputs.
+priv fn audio_reply(bus: std.cell.Cell<AudioState>, hw: AudioState, result: i32) -> i32 {
+    let next = hw
+    next.calls += 1
+    assert next.calls < 1000
+    bus.set(next)
+    if next.calls == next.fault { -4 } else { result }
+}
+
+priv fn unexpected_audio_call() -> i32 {
+    assert false
+    -1
+}
+
+priv layer AudioBoard(bus: std.cell.Cell<AudioState>): BoardHal {
+    fn read_reg(address: i32, reg: i32, polls: i32) -> i32 {
+        assert polls == AUDIO_POLLS && reg >= 0 && reg <= 255
+        let hw = bus.get()
+        if address == DAC { return audio_reply(bus, hw, hw.reg[reg.to_u32()]) }
+        assert address == EXP && (reg == 3 || reg == 7)
+        audio_reply(bus, hw, if reg == 3 { hw.latch } else { hw.dir })
+    }
+
+    fn write_reg(address: i32, reg: i32, value: i32, polls: i32) -> i32 {
+        assert polls == AUDIO_POLLS && value >= 0 && value < 256
+        let hw = bus.get()
+        if address == DAC {
+            assert reg >= 0 && reg <= 0x45 && hw.routed
+            assert hw.reg[0xfd] == 0x83 && hw.reg[0xfe] == 0x11
+            if reg != hw.drop_write { hw.reg[reg.to_u32()] = value }
+        } else if address == EXP && reg == 7 {
+            assert (hw.latch & PA) == 0 && value == (hw.dir & 0xef)
+            hw.dir = value
+        } else {
+            assert address == EXP && reg == 3 && ((value ^ hw.latch) & 0xef) == 0
+            if (value & PA) != 0 {
+                assert (hw.dir & PA) == 0 && hw.routed
+                assert hw.reg[0x31] == 0x60 && hw.reg[0x32] == 0x8f
+                assert hw.reg[9] == 0x0c && hw.reg[0x12] == 0
+                assert (hw.reg[0x44] & 0x80) == 0
+                hw.start = hw.time
+                hw.enabled += 1
+            } else if hw.lost_shutdown && hw.enabled != 0 {
+                hw.lost_shutdown = false
+                bus.set(hw)
+                return -4
+            }
+            // Expander register 3 is distinct from DAC register 3.
+            if hw.drop_write != 0x103 { hw.latch = value }
+        }
+        audio_reply(bus, hw, 0)
+    }
+
+    fn claim_output(pin: i32, initial: i32, open_drain: i32, pull: i32) -> i32 {
+        assert initial == 0 && open_drain == 0 && pull == 0 && pin >= 0 && pin < 20
+        let hw = bus.get()
+        if hw.routed {
+            assert pin == 10 && (hw.latch & PA) == 0
+            assert hw.reg[0] == 0x1f && hw.reg[1] == 0
+            hw.released = true
+        }
+        hw.pins |= 1u32 << pin.to_u32()
+        audio_reply(bus, hw, 0)
+    }
+
+    fn claim_input(pin: i32, pull: i32) -> i32 { unexpected_audio_call() }
+    fn read(pin: i32) -> i32 { unexpected_audio_call() }
+    fn enable() -> i32 { unexpected_audio_call() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { unexpected_audio_call() }
+    fn route(scl: i32, sda: i32) -> i32 { unexpected_audio_call() }
+    fn start_pwm(ch: i32, timer: i32, hz: i32, duty: i32) -> i32 { unexpected_audio_call() }
+    fn stop_pwm(ch: i32, timer: i32) -> i32 { unexpected_audio_call() }
+    fn route_pwm(ch: i32, timer: i32, pin: i32) -> i32 { unexpected_audio_call() }
+    fn duty_pwm(ch: i32, timer: i32, level: i32) -> i32 { unexpected_audio_call() }
+}
+
+// Playback shares TIMG1/T1 with touch but must leave I2C1 alone.
+priv layer AudioTimer(bus: std.cell.Cell<AudioState>): TouchBus {
+    fn capture(polls: i32) -> i32 {
+        assert polls == AUDIO_POLLS
+        let hw = bus.get()
+        if !hw.stuck { hw.time = std.u32.wrapping_add(hw.time, 1000u32) }
+        audio_reply(bus, hw, 0)
+    }
+
+    fn ticks() -> u32 { bus.get().time }
+    fn enable() -> i32 { unexpected_audio_call() }
+    fn init(xtal_hz: i32, bus_hz: i32) -> i32 { unexpected_audio_call() }
+    fn route(scl: i32, sda: i32) -> i32 { unexpected_audio_call() }
+    fn query(address: i32, lo: i32, hi: i32, polls: i32) -> i32 { unexpected_audio_call() }
+    fn begin(address: i32, cmd: i32, count: i32) -> i32 { unexpected_audio_call() }
+    fn push(word: u32, count: i32) -> i32 { unexpected_audio_call() }
+    fn commit(polls: i32) -> i32 { unexpected_audio_call() }
+    fn receive(address: i32, count: i32, polls: i32) -> i32 { unexpected_audio_call() }
+    fn pop() -> i32 { unexpected_audio_call() }
+}
+
+priv layer AudioDma(bus: std.cell.Cell<AudioState>): SpeakerBus {
+    fn dma_enable() -> i32 {
+        let hw = bus.get()
+        assert (hw.latch & PA) == 0 && (hw.dir & PA) == 0
+        hw.dma = true
+        audio_reply(bus, hw, 0)
+    }
+
+    fn init(polls: i32) -> i32 {
+        let hw = bus.get()
+        assert hw.dma && polls == AUDIO_POLLS
+        hw.clock = true
+        audio_reply(bus, hw, 0)
+    }
+
+    fn route(mclk: i32, bclk: i32, ws: i32, dout: i32) -> i32 {
+        let hw = bus.get()
+        assert hw.clock && mclk == 10 && bclk == 11 && ws == 12 && dout == 16
+        assert hw.pins == ((1u32 << 10u32) | (1u32 << 11u32) | (1u32 << 12u32) | (1u32 << 16u32))
+        hw.routed = true
+        audio_reply(bus, hw, 0)
+    }
+
+    fn write(src: u32, size: u32, desc: u32, polls: i32) -> i32 {
+        let hw = bus.get()
+        assert src == AUDIO_SRC + hw.tx.to_u32() * BLOCK_SIZE && size == BLOCK_SIZE && polls == AUDIO_POLLS
+        assert desc == (if hw.blocks > 1 { SEQUENCE_DESC } else { AUDIO_DESC })
+        assert hw.enabled != 0 && (hw.latch & PA) != 0 && std.u32.wrapping_sub(hw.time, hw.start) >= 10000u32
+        assert hw.reg[0x31] == 0 && hw.reg[0x32] == 0x8f
+        assert hw.reg[0] == 0x80 && hw.reg[4] == 0x20 && (hw.reg[7] & 0x10) != 0
+        hw.tx += 1
+        assert hw.tx <= hw.blocks
+        if hw.tx == hw.fail_at {
+            bus.set(hw)
+            return -2
+        }
+        audio_reply(bus, hw, hw.tx_error)
+    }
+}
+
+priv fn invalid_playback(bus: std.cell.Cell<AudioState>) {
+    provide { AudioBoard(bus), AudioTimer(bus), AudioDma(bus) } {
+        for polls in [0i32, 65536] {
+            assert speaker_play(AUDIO_SRC, BLOCK_SIZE, AUDIO_DESC, polls) == -1
+        }
+        assert speaker_play(AUDIO_SRC, BLOCK_SIZE, AUDIO_SRC + 4u32, AUDIO_POLLS) == -1
+        for src in [AUDIO_SRC + 1u32, 0xfffffffcu32] {
+            assert speaker_play(src, BLOCK_SIZE, AUDIO_DESC, AUDIO_POLLS) == -1
+        }
+        for size in [0u32, 4096u32] {
+            assert speaker_play(AUDIO_SRC, size, AUDIO_DESC, AUDIO_POLLS) == -1
+        }
+        for count in [0i32, 9] {
+            assert speaker_sequence(AUDIO_SRC, count, AUDIO_DESC, AUDIO_POLLS) == -1
+        }
+        assert speaker_sequence(AUDIO_SRC, 2, AUDIO_DESC, AUDIO_POLLS) == -1
+        assert speaker_sequence(0x3fcff000u32, 2, AUDIO_DESC, AUDIO_POLLS) == -1
+    }
+}
+
+priv fn play(bus: std.cell.Cell<AudioState>) -> i32 {
+    let result = provide { AudioBoard(bus), AudioTimer(bus), AudioDma(bus) } {
+        speaker_play(AUDIO_SRC, BLOCK_SIZE, AUDIO_DESC, AUDIO_POLLS)
+    }
+    let hw = bus.get()
+    assert (hw.latch & 0xef) == 0x86 && (hw.dir & 0xef) == 0xed
+    if hw.enabled != 0 { assert (hw.latch & PA) == 0 }
+    result
+}
+
+priv fn play_sequence(bus: std.cell.Cell<AudioState>) -> i32 {
+    provide { AudioBoard(bus), AudioTimer(bus), AudioDma(bus) } {
+        speaker_sequence(AUDIO_SRC, 8, SEQUENCE_DESC, AUDIO_POLLS)
+    }
+}
+
+test "Watcher speaker rejects invalid DMA regions, budgets and sequence lengths before I/O" {
+    let bus = std.cell.Cell.new(AudioState.new())
+    invalid_playback(bus)
+    assert bus.get().calls == 0
+}
+
+test "Watcher speaker handles timer wrap, mutes on success and propagates every HAL fault" {
+    let bus = std.cell.Cell.new(AudioState.new())
+    assert play(bus) == 0
+    let good = bus.get()
+    assert good.tx == 1 && good.enabled == 1 && good.released
+    assert good.reg[0x31] == 0x60 && good.reg[0x12] == 2
+    for fault in 1i32..=good.calls {
+        bus.set(AudioState { fault, ..AudioState.new() })
+        assert play(bus) < 0
+        assert bus.get().calls >= fault
+    }
+}
+
+test "Watcher speaker leaves the amplifier off for bad IDs and dropped writes" {
+    for id in [0xfdu32, 0xfeu32] {
+        let initial = AudioState.new()
+        initial.reg[id] ^= 1
+        let bus = std.cell.Cell.new(initial)
+        assert play(bus) == -8
+        assert bus.get().enabled == 0
+    }
+    for drop_write in [0x103i32, 0x31, 0x32, 9, 0x12] {
+        let bus = std.cell.Cell.new(AudioState { drop_write, ..AudioState.new() })
+        assert play(bus) < 0
+        assert bus.get().enabled == 0
+    }
+}
+
+test "Watcher speaker preserves clocks after unconfirmed DMA abort and retries a lost shutdown" {
+    let bus = std.cell.Cell.new(AudioState { tx_error: -5, ..AudioState.new() })
+    assert play(bus) == -5
+    assert bus.get().tx == 1 && !bus.get().released
+    bus.set(AudioState { lost_shutdown: true, ..AudioState.new() })
+    assert play(bus) == -10
+    assert bus.get().tx == 1 && !bus.get().lost_shutdown
+    bus.set(AudioState { stuck: true, ..AudioState.new() })
+    assert play(bus) == -2
+    assert bus.get().enabled == 0
+}
+
+test "Watcher speaker powers up once and stops on the first failed block of eight" {
+    for fail_at in 0i32..=8 {
+        let bus = std.cell.Cell.new(AudioState { blocks: 8, fail_at, ..AudioState.new() })
+        assert play_sequence(bus) == (if fail_at == 0 { 0 } else { -2 })
+        let hw = bus.get()
+        assert hw.tx == (if fail_at == 0 { 8 } else { fail_at })
+        assert hw.enabled == 1 && hw.released && (hw.latch & PA) == 0
+        assert hw.reg[0x31] == 0x60
+    }
+}

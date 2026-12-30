@@ -1,0 +1,16 @@
+namespace board
+
+test "only Watcher v0.2 at DIO 32 MiB, 40 MHz and strictly below 32 KiB" {
+    let header = std.enc.hex_decode_vec("e902025000000000ee000000090000020002000000000001")?
+    assert watcher_profile(header)
+    for i in [0u64, 1, 2, 3, 8, 9, 12, 14, 15, 16, 17, 18, 19, 23] {
+        header[i] ^= 1
+        assert !watcher_profile(header)
+        header[i] ^= 1
+    }
+    assert !watcher_profile(header[..23])
+    while header.len() < 32767 { header.push(0) }
+    assert watcher_profile(header)
+    header.push(0)
+    assert !watcher_profile(header)
+}
